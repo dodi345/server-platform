@@ -246,7 +246,9 @@ sudo app backup-restore grammar [latest|<file>] [--with-env]
 ```
 
 Restore menghentikan app, memindahkan file lama ke `*.sebelum-restore-<waktu>`, memasang file dari backup,
-lalu menjalankan app lagi dengan health check. Kunci privat diketik (tidak tampil) atau `--key-file <path>`.
+lalu menjalankan app lagi dengan health check. Kalau gagal di tengah (disk penuh, izin folder, dsb.), file lama
+dikembalikan ke tempatnya dan app dinyalakan lagi; pesan errornya menyebut kalau ada yang tidak bisa dikembalikan.
+Kunci privat diketik (tidak tampil) atau `--key-file <path>`.
 **VM hilang total:** install platform → `sudo app register <nama>` → `sudo app backup-setup --public-key …`
 → `sudo app backup-restore <nama> --with-env` → deploy ulang (Re-run job di GitHub).
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import { handleRequest } from "../lib/agent.js";
 import {
   BackupError,
@@ -235,6 +235,82 @@ describe("backup → verify → restore (R2 palsu, SQLite sungguhan)", () => {
     await restoreBackup({ paths: env.paths, sys: fake.sys }, s3, "words", "latest", keys.privateKey, { withEnv: true });
     assert.equal(fs.readFileSync(app.env, "utf8"), "TOKEN=rahasia-app\n");
     assert.equal(fs.statSync(app.env).mode & 0o777, 0o600);
+  });
+
+  it("restore gagal di tengah: data lama dikembalikan dan app dinyalakan lagi", async () => {
+    await main(["register", "words"], { paths: env.paths, sys: fakeSystem().sys });
+    const app = appPaths(env.paths, "words");
+    fs.writeFileSync(app.env, "TOKEN=rahasia-app\n");
+    const manifest = nodeManifest("words", { shared: ["data", "media"], backup: ["data/app.db", "media/foto.txt"] });
+    await deploy({ paths: env.paths, sys: fakeSystem().sys, name: "words", sha: "abcdef1234", archive: makeArchive(env.root, manifest, NODE_FILES), stableMs: 0 });
+    fs.mkdirSync(path.join(app.shared, "media"), { recursive: true });
+    fs.writeFileSync(path.join(app.shared, "media", "foto.txt"), "foto lama");
+    const db = new DatabaseSync(path.join(app.shared, "data", "app.db"));
+    db.exec("CREATE TABLE kata (teks TEXT); INSERT INTO kata VALUES ('dari-backup');");
+    const keys = configure();
+    const s3 = fakeS3();
+    await runBackup({ paths: env.paths, sys: fakeSystem().sys, s3: () => s3 });
+    db.exec("DELETE FROM kata; INSERT INTO kata VALUES ('data-terbaru');");
+    db.close();
+
+    // Item kedua gagal (folder media tidak bisa ditulis) setelah app.db sudah diganti.
+    const media = path.join(app.shared, "media");
+    fs.chmodSync(media, 0o555);
+    const fake = fakeSystem();
+    try {
+      await assert.rejects(
+        restoreBackup({ paths: env.paths, sys: fake.sys }, s3, "words", "latest", keys.privateKey, { withEnv: false }),
+        (/** @type {unknown} */ err) =>
+          err instanceof BackupError && /Data lama dikembalikan/.test(err.message) && !/TIDAK/.test(err.message) && /dinyalakan lagi/.test(err.message),
+      );
+    } finally {
+      fs.chmodSync(media, 0o755);
+    }
+
+    const stop = fake.calls.indexOf("systemctl stop app@words.service");
+    const start = fake.calls.indexOf("systemctl start app@words.service");
+    assert.ok(stop >= 0 && start > stop, fake.calls.join("\n"));
+    const current = new DatabaseSync(path.join(app.shared, "data", "app.db"), { readOnly: true });
+    assert.deepEqual(current.prepare("SELECT teks FROM kata").all().map((r) => r.teks), ["data-terbaru"]);
+    current.close();
+    assert.equal(fs.readFileSync(path.join(media, "foto.txt"), "utf8"), "foto lama");
+    const leftovers = [...fs.readdirSync(path.join(app.shared, "data")), ...fs.readdirSync(media)].filter((f) => f.includes(".sebelum-restore-"));
+    assert.deepEqual(leftovers, []);
+  });
+
+  it("restore gagal karena file lama tidak bisa dipindah (mis. mount point): file lama tidak dihapus", async () => {
+    await main(["register", "words"], { paths: env.paths, sys: fakeSystem().sys });
+    const app = appPaths(env.paths, "words");
+    const manifest = nodeManifest("words", { shared: ["data", "media"], backup: ["data/app.db", "media/foto.txt"] });
+    await deploy({ paths: env.paths, sys: fakeSystem().sys, name: "words", sha: "abcdef1234", archive: makeArchive(env.root, manifest, NODE_FILES), stableMs: 0 });
+    const media = path.join(app.shared, "media");
+    fs.mkdirSync(media, { recursive: true });
+    fs.writeFileSync(path.join(media, "foto.txt"), "foto lama");
+    const db = new DatabaseSync(path.join(app.shared, "data", "app.db"));
+    db.exec("CREATE TABLE kata (teks TEXT); INSERT INTO kata VALUES ('dari-backup');");
+    db.close();
+    const keys = configure();
+    const s3 = fakeS3();
+    await runBackup({ paths: env.paths, sys: fakeSystem().sys, s3: () => s3 });
+    fs.writeFileSync(path.join(media, "foto.txt"), "foto terbaru");
+
+    const realRename = fs.renameSync;
+    mock.method(fs, "renameSync", (/** @type {fs.PathLike} */ from, /** @type {fs.PathLike} */ to) => {
+      if (String(from).endsWith(`${path.sep}foto.txt`)) throw Object.assign(new Error(`EBUSY: resource busy or locked, rename '${from}'`), { code: "EBUSY" });
+      return realRename(from, to);
+    });
+    const fake = fakeSystem();
+    try {
+      await assert.rejects(
+        restoreBackup({ paths: env.paths, sys: fake.sys }, s3, "words", "latest", keys.privateKey, { withEnv: false }),
+        (/** @type {unknown} */ err) => err instanceof BackupError && /EBUSY/.test(err.message) && /Data lama dikembalikan/.test(err.message),
+      );
+    } finally {
+      mock.restoreAll();
+    }
+
+    assert.equal(fs.readFileSync(path.join(media, "foto.txt"), "utf8"), "foto terbaru");
+    assert.ok(fake.calls.includes("systemctl start app@words.service"), fake.calls.join("\n"));
   });
 
   it("kunci privat yang bukan pasangan config ditolak sebelum mengunduh", async () => {
