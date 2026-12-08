@@ -124,6 +124,69 @@ describe("agent: operasi", () => {
     assert.doesNotMatch(set.fake.logs.join("\n"), /spasi/);
   });
 
+  describe("env-set/env-unset dengan restart: true (dipakai panel)", () => {
+    const ORIGINAL = "TOKEN=rahasia-sekali\n# komentar\nLAIN=1\n";
+    // App palsu yang hanya sehat kalau .env berisi token yang benar.
+    const healthyWithToken = () => ({
+      health: () => (fs.readFileSync(appPaths(env.paths, "words").env, "utf8").includes("rahasia-sekali") ? 200 : 0),
+    });
+    const restarts = (/** @type {string[]} */ calls) => calls.filter((c) => c === "systemctl restart app@words.service").length;
+
+    it("restart sehat → nilai baru tetap, hasil restart dikembalikan", async () => {
+      await registerAndDeploy();
+      const { response, fake } = await call({ op: "env-set", name: "words", key: "BARU", value: "x", restart: true }, healthyWithToken());
+      assert.deepEqual(response, { ok: true, data: { key: "BARU", restart: { ok: true } } });
+      assert.equal(fs.readFileSync(appPaths(env.paths, "words").env, "utf8"), `${ORIGINAL}BARU=x\n`);
+      assert.equal(restarts(fake.calls), 1);
+    });
+
+    it("restart gagal → isi .env lama dikembalikan persis, app di-restart lagi dan sehat", async () => {
+      await registerAndDeploy();
+      const { response, fake } = await call(
+        { op: "env-set", name: "words", key: "TOKEN", value: "salah-ketik", restart: true, actor: "dodi" },
+        healthyWithToken(),
+      );
+      assert.equal(response.ok, true);
+      const result = /** @type {any} */ (response.data).restart;
+      assert.equal(result.ok, false);
+      assert.equal(result.reverted, true);
+      assert.match(result.error, /tidak menjawab/);
+      assert.match(result.error, /nilai lama dikembalikan, words sehat lagi/i);
+      assert.equal(fs.readFileSync(appPaths(env.paths, "words").env, "utf8"), ORIGINAL);
+      assert.equal(fs.statSync(appPaths(env.paths, "words").env).mode & 0o777, 0o600);
+      assert.equal(restarts(fake.calls), 2);
+      assert.match(fake.logs.join("\n"), /env-set words TOKEN.*dikembalikan/);
+      assert.doesNotMatch(fake.logs.join("\n"), /salah-ketik|rahasia-sekali/);
+    });
+
+    it("env-unset yang membuat app gagal → variabel dikembalikan", async () => {
+      await registerAndDeploy();
+      const { response } = await call({ op: "env-unset", name: "words", key: "TOKEN", restart: true }, healthyWithToken());
+      assert.equal(/** @type {any} */ (response.data).restart.reverted, true);
+      assert.equal(fs.readFileSync(appPaths(env.paths, "words").env, "utf8"), ORIGINAL);
+    });
+
+    it("tetap tidak sehat dengan nilai lama → nilai lama tetap dipasang, pesan menyebut app masih bermasalah", async () => {
+      await registerAndDeploy();
+      const { response } = await call({ op: "env-set", name: "words", key: "LAIN", value: "2", restart: true }, { health: () => 0 });
+      const result = /** @type {any} */ (response.data).restart;
+      assert.equal(result.reverted, true);
+      assert.match(result.error, /tetap tidak sehat/);
+      assert.equal(fs.readFileSync(appPaths(env.paths, "words").env, "utf8"), ORIGINAL);
+    });
+
+    it("app belum pernah di-deploy → nilai disimpan tanpa restart (tidak dikembalikan)", async () => {
+      await main(["register", "words"], { paths: env.paths, sys: fakeSystem().sys });
+      const { response, fake } = await call({ op: "env-set", name: "words", key: "TOKEN", value: "x", restart: true });
+      const result = /** @type {any} */ (response.data).restart;
+      assert.equal(result.ok, false);
+      assert.equal(result.reverted, false);
+      assert.match(result.error, /belum pernah di-deploy/);
+      assert.match(fs.readFileSync(appPaths(env.paths, "words").env, "utf8"), /^TOKEN=x$/m);
+      assert.equal(restarts(fake.calls), 0);
+    });
+  });
+
   it("restart dan rollback memakai alur deploy yang sama (health check)", async () => {
     await registerAndDeploy();
     const restart = await call({ op: "restart", name: "words" });

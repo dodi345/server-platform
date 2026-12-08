@@ -81,13 +81,18 @@ export function fakeSystem(options = {}) {
  * @param {string} dir folder kerja
  * @param {Record<string, unknown>} manifest
  * @param {Record<string, string>} files path relatif → isi
+ * @param {Record<string, string>} [links] path relatif → target symlink (apa adanya)
  */
-export function makeArchive(dir, manifest, files) {
+export function makeArchive(dir, manifest, files, links = {}) {
   const src = fs.mkdtempSync(path.join(dir, "src-"));
   fs.writeFileSync(path.join(src, "deploy.json"), JSON.stringify(manifest));
   for (const [file, content] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(src, file)), { recursive: true });
     fs.writeFileSync(path.join(src, file), content);
+  }
+  for (const [file, target] of Object.entries(links)) {
+    fs.mkdirSync(path.dirname(path.join(src, file)), { recursive: true });
+    fs.symlinkSync(target, path.join(src, file));
   }
   const archive = path.join(dir, `${path.basename(src)}.tgz`);
   const result = realRun("tar", ["-czf", archive, "-C", src, "."]);

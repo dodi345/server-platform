@@ -11,6 +11,7 @@ StandardOutput=socket
 StandardError=journal
 SyslogIdentifier=server-platform-agent
 User=root
-# Restart/rollback menunggu health check sampai 60 detik.
+# Restart/rollback menunggu health check sampai 60 detik; env-set dengan restart yang gagal
+# me-restart dua kali (nilai baru, lalu nilai lama dikembalikan), jadi batasnya 5 menit.
 TimeoutStartSec=0
-RuntimeMaxSec=180
+RuntimeMaxSec=300

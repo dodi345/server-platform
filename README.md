@@ -169,6 +169,10 @@ sudo app backup-list <nama> | backup-verify <nama> | backup-restore <nama>
   IP Cloudflare (`caddy/Caddyfile`), lalu mengirim IP asli ke app node sebagai `X-Real-IP` (selalu ditimpa). Pakai
   header itu untuk pembatas percobaan login.
 - **Rahasia hanya di `shared/.env` di server.** `app env --keys` dan pesan error tidak pernah menampilkan nilainya.
+- **Situs statis tidak bisa menyajikan file di luar paketnya (v1.7).** Caddy mengikuti symlink, jadi deploy situs
+  statis ditolak kalau paketnya berisi symlink yang menunjuk ke luar release (dicek dengan path asli, termasuk
+  symlink berantai lewat `..`) atau symlink rusak. Tanpa ini, paket bisa menyajikan file apa pun yang bisa dibaca
+  user `caddy`, termasuk private key TLS semua domain.
 
 ## 6. Agent (untuk panel)
 
@@ -179,6 +183,9 @@ Panel ([server-panel](https://github.com/dodi345/server-panel)) tidak jalan seba
 - **Operasi yang ada:** `list`, `status`, `logs`, `restart`, `rollback`, `env-keys` (nama variabel saja), `env-set`,
   dan `env-unset`. Tidak ada register/remove/exec, tidak ada perintah bebas, dan tidak ada operasi yang
   mengembalikan nilai env.
+- **`env-set` / `env-unset` dengan `"restart": true` (v1.7, dipakai panel):** app langsung di-restart + health check.
+  Kalau gagal, isi `.env` lama dipasang kembali persis dan app di-restart lagi, jadi salah ketik dari panel tidak
+  membuat app mati (termasuk env panel itu sendiri). Hasilnya di `restart: { ok, error, reverted }`.
 - **`list` / `status`:** per app: tipe, domain, port, versi aktif dan sebelumnya, hasil deploy terakhir
   (`lastDeploy`, termasuk yang gagal/rollback; v1.4), dan properti systemd (status, RAM, jumlah restart otomatis).
 - **Siapa yang boleh:** hanya app yang diberi `sudo app agent-access <nama>`; app lain ditolak di level socket.

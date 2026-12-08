@@ -282,6 +282,47 @@ describe("deploy situs statis", () => {
     const manifest = { name: "situs", type: "static", domains: ["contoh.com"], package: ["dist"], root: "dist" };
     await assert.rejects(run("situs", SHA1, manifest, fakeSystem(), { "dist/a.html": "x" }), /index\.html/);
   });
+
+  // Caddy file_server mengikuti symlink: tanpa cek ini, paket statis bisa menyajikan file apa pun
+  // yang bisa dibaca user caddy (mis. private key TLS semua domain di /var/lib/caddy).
+  const STATIC = { name: "situs", type: "static", domains: ["contoh.com"], package: ["dist"], root: "dist" };
+  const INDEX = { "dist/index.html": "<h1>hai</h1>" };
+
+  /**
+   * @param {Record<string, string>} links
+   */
+  function runWithLinks(links) {
+    const archive = makeArchive(env.root, STATIC, INDEX, links);
+    return deploy({ paths: env.paths, sys: fakeSystem().sys, name: "situs", sha: SHA1, archive, healthTimeoutMs: 5_000, stableMs: 0 });
+  }
+
+  it("symlink ke luar release ditolak sebelum app disentuh", async () => {
+    await register("situs");
+    const outside = path.join(env.root, "rahasia.key");
+    fs.writeFileSync(outside, "PRIVATE KEY");
+    await assert.rejects(
+      runWithLinks({ "dist/kunci.key": outside }),
+      (error) => error instanceof DeployError && /symlink/.test(error.message) && /dist\/kunci\.key/.test(error.message),
+    );
+    const app = appPaths(env.paths, "situs");
+    assert.equal(fs.existsSync(app.current), false);
+    assert.equal(fs.existsSync(app.site), false);
+  });
+
+  it("symlink berantai yang keluar lewat '..' juga ditolak (dicek dengan path asli, bukan teks path)", async () => {
+    await register("situs");
+    // dist/a/b/naik → dist; dist/lolos → a/b/naik/../.. = folder releases/ (di luar release).
+    await assert.rejects(
+      runWithLinks({ "dist/a/b/naik": "../..", "dist/lolos": "a/b/naik/../.." }),
+      (error) => error instanceof DeployError && /dist\/lolos/.test(error.message),
+    );
+  });
+
+  it("symlink yang tetap di dalam release boleh", async () => {
+    await register("situs");
+    await runWithLinks({ "dist/terbaru.html": "index.html" });
+    assert.equal(fs.existsSync(appPaths(env.paths, "situs").current), true);
+  });
 });
 
 describe("releaseName", () => {
