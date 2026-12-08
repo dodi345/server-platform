@@ -1,18 +1,22 @@
 // @ts-check
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { execArgs, main } from "../lib/cli.js";
 import { deploy } from "../lib/deploy.js";
+import { readDnsConfig, writeDnsConfig } from "../lib/dns.js";
 import { appPaths } from "../lib/registry.js";
 import {
   createTestEnv,
+  fakeCloudflare,
   fakeSystem,
   makeArchive,
   NODE_FILES,
   nodeManifest,
   PYTHON_FILES,
   pythonManifest,
+  stackfolioRecords,
 } from "./helpers.js";
 
 /** @type {ReturnType<typeof createTestEnv>} */
@@ -176,5 +180,256 @@ describe("app exec", () => {
     const notDeployed = ctx();
     assert.equal(await main(["exec", "words", "ls"], notDeployed.context), 1);
     assert.match(notDeployed.fake.logs.join("\n"), /belum pernah di-deploy/);
+  });
+});
+
+describe("perintah DNS (dns-setup, dns-status, dns-sync, dns-origin, remove)", () => {
+  const TOKEN = "cf-token-rahasia-123";
+  const SERVER_IP = "203.0.113.10";
+  const OTHER_IP = "198.51.100.20";
+  const ORIGIN = "origin.stackfolio.web.id";
+
+  /** @typedef {import("./helpers.js").ZoneRecord} ZoneRecord */
+
+  /**
+   * @param {string} id
+   * @param {string} type
+   * @param {string} name
+   * @param {string} content
+   * @param {string | null} comment
+   * @returns {ZoneRecord}
+   */
+  const zr = (id, type, name, content, comment) => ({ zoneId: "z1", id, type, name, content, proxied: true, comment });
+  const ownOrigin = (/** @type {string} */ ip) => zr("o1", "A", ORIGIN, ip, "server-platform: origin");
+
+  /**
+   * @param {ReturnType<typeof fakeCloudflare>} cf
+   * @param {{ answers?: string[], secret?: string, detected?: string }} [opts]
+   */
+  function dnsCtx(cf, opts = {}) {
+    const fake = fakeSystem();
+    const answers = [...(opts.answers ?? [])];
+    return {
+      fake,
+      context: {
+        paths: env.paths,
+        sys: fake.sys,
+        cloudflare: cf.factory,
+        ask: async () => answers.shift() ?? "",
+        readSecret: async () => opts.secret ?? TOKEN,
+        detectIp: async () => opts.detected ?? SERVER_IP,
+      },
+    };
+  }
+
+  /**
+   * Register + deploy tanpa dns.json (Cloudflare belum dipakai).
+   * @param {string} name
+   * @param {number} port
+   */
+  async function deployApp(name, port) {
+    await main(["register", name], ctx().context);
+    const archive = makeArchive(env.root, nodeManifest(name, { port }), NODE_FILES);
+    await deploy({ paths: env.paths, sys: fakeSystem().sys, name, sha: "abcdef1", archive, stableMs: 0 });
+  }
+
+  /** @param {string} domain */
+  function addCertificate(domain) {
+    const dir = path.join(env.paths.caddyCertificates, "acme-v02.api.letsencrypt.org-directory", domain);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${domain}.crt`), "cert");
+  }
+
+  /** @param {ReturnType<typeof fakeCloudflare>} cf @param {string} name */
+  const named = (cf, name) => cf.records.filter((r) => r.name === name && ["A", "AAAA", "CNAME"].includes(r.type));
+  const WRITES = /^(createRecord|updateRecord|deleteRecord|replaceRecords)/;
+
+  it("dns-setup --ip: token diverifikasi, config 600 disimpan, tidak ada record yang ditulis", async () => {
+    const cf = fakeCloudflare({ records: stackfolioRecords() });
+    const { context, fake } = dnsCtx(cf);
+    assert.equal(await main(["dns-setup", "--ip", SERVER_IP], context), 0);
+    assert.deepEqual(readDnsConfig(env.paths), { apiToken: TOKEN, originIp: SERVER_IP });
+    assert.equal(fs.statSync(env.paths.dnsConfig).mode & 0o777, 0o600);
+    assert.deepEqual(cf.calls.filter((c) => WRITES.test(c)), []);
+    assert.ok(fake.logs.some((l) => l.includes("stackfolio.web.id")));
+    assert.ok(!fake.logs.join("\n").includes(TOKEN));
+  });
+
+  it("dns-setup tanpa --ip: IP terdeteksi dipakai setelah dijawab 'ya'", async () => {
+    const cf = fakeCloudflare();
+    assert.equal(await main(["dns-setup"], dnsCtx(cf, { answers: ["ya"] }).context), 0);
+    assert.equal(readDnsConfig(env.paths)?.originIp, SERVER_IP);
+  });
+
+  it("dns-setup tanpa --ip: jawaban IPv4 lain dipakai", async () => {
+    const cf = fakeCloudflare();
+    assert.equal(await main(["dns-setup"], dnsCtx(cf, { answers: ["192.0.2.7"] }).context), 0);
+    assert.equal(readDnsConfig(env.paths)?.originIp, "192.0.2.7");
+  });
+
+  it("dns-setup dibatalkan: config tidak ditulis", async () => {
+    const cf = fakeCloudflare();
+    const { context, fake } = dnsCtx(cf, { answers: ["tidak"] });
+    assert.equal(await main(["dns-setup"], context), 1);
+    assert.equal(readDnsConfig(env.paths), null);
+    assert.ok(fake.logs.some((l) => l.includes("203.0.113.10")), "IP terdeteksi ditampilkan sebelum ditanya");
+    assert.ok(fake.logs.some((l) => l.includes("dibatalkan")));
+  });
+
+  it("dns-setup dengan token yang tidak bisa dipakai: gagal, config tidak ditulis", async () => {
+    const cf = fakeCloudflare({ down: true });
+    const { context, fake } = dnsCtx(cf);
+    assert.equal(await main(["dns-setup", "--ip", SERVER_IP], context), 1);
+    assert.equal(readDnsConfig(env.paths), null);
+    assert.deepEqual(cf.tokens, [TOKEN]);
+    assert.ok(fake.logs.some((l) => l.includes("tidak bisa dihubungi")));
+  });
+
+  it("dns-setup ulang dengan token kosong: token lama dipakai, IP diganti", async () => {
+    writeDnsConfig(env.paths, { apiToken: "token-lama", originIp: OTHER_IP });
+    const cf = fakeCloudflare();
+    assert.equal(await main(["dns-setup", "--ip", SERVER_IP], dnsCtx(cf, { secret: "" }).context), 0);
+    assert.deepEqual(readDnsConfig(env.paths), { apiToken: "token-lama", originIp: SERVER_IP });
+    assert.deepEqual(cf.tokens, ["token-lama"]);
+  });
+
+  it("dns-status: origin per zone dan status tiap domain", async () => {
+    await deployApp("words", 4300);
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    const cf = fakeCloudflare({ records: [...stackfolioRecords(), ownOrigin(SERVER_IP), zr("a1", "A", "words.stackfolio.web.id", SERVER_IP, null)] });
+    const { context, fake } = dnsCtx(cf);
+    assert.equal(await main(["dns-status"], context), 0);
+    const text = fake.logs.join("\n");
+    assert.match(text, /origin\.stackfolio\.web\.id: 203\.0\.113\.10 \(server ini\)/);
+    assert.match(text, /words\.stackfolio\.web\.id \(words\): manual \(bisa diambil alih\)/);
+    assert.deepEqual(cf.calls.filter((c) => WRITES.test(c)), []);
+  });
+
+  it("dns-status tanpa dns.json: gagal dengan petunjuk dns-setup", async () => {
+    const { context, fake } = dnsCtx(fakeCloudflare());
+    assert.equal(await main(["dns-status"], context), 1);
+    assert.ok(fake.logs.some((l) => l.includes("sudo app dns-setup")));
+  });
+
+  it("dns-sync: A manual semua app diambil alih", async () => {
+    await deployApp("words", 4300);
+    await deployApp("kata", 4301);
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    const cf = fakeCloudflare({
+      records: [
+        ...stackfolioRecords(),
+        ownOrigin(SERVER_IP),
+        zr("a1", "A", "words.stackfolio.web.id", SERVER_IP, null),
+        zr("a2", "A", "kata.stackfolio.web.id", SERVER_IP, null),
+      ],
+    });
+    assert.equal(await main(["dns-sync"], dnsCtx(cf).context), 0);
+    assert.equal(named(cf, "words.stackfolio.web.id")[0]?.comment, "server-platform: app words");
+    assert.equal(named(cf, "kata.stackfolio.web.id")[0]?.comment, "server-platform: app kata");
+  });
+
+  it("dns-sync: satu app bentrok → exit 1, app lain tetap diproses", async () => {
+    await deployApp("words", 4300);
+    await deployApp("kata", 4301);
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    const cf = fakeCloudflare({
+      records: [...stackfolioRecords(), ownOrigin(SERVER_IP), zr("a1", "A", "kata.stackfolio.web.id", OTHER_IP, null), zr("a2", "A", "words.stackfolio.web.id", SERVER_IP, null)],
+    });
+    const { context, fake } = dnsCtx(cf);
+    assert.equal(await main(["dns-sync"], context), 1);
+    assert.ok(fake.logs.some((l) => l.startsWith("✗ kata")));
+    assert.equal(named(cf, "words.stackfolio.web.id")[0]?.type, "CNAME");
+  });
+
+  it("dns-origin: origin dipindah ke server ini setelah PINDAH, lalu Caddy di-reload", async () => {
+    await deployApp("words", 4300);
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    addCertificate("words.stackfolio.web.id");
+    const app = zr("c1", "CNAME", "words.stackfolio.web.id", ORIGIN, "server-platform: app words");
+    const cf = fakeCloudflare({ records: [...stackfolioRecords(), ownOrigin(OTHER_IP), app] });
+    const { context, fake } = dnsCtx(cf, { answers: ["PINDAH"] });
+    assert.equal(await main(["dns-origin"], context), 0);
+    assert.equal(named(cf, ORIGIN)[0]?.content, SERVER_IP);
+    assert.deepEqual(named(cf, "words.stackfolio.web.id"), [app]);
+    assert.ok(fake.calls.includes("systemctl reload caddy"));
+    assert.ok(fake.logs.some((l) => l.includes(`${OTHER_IP} → ${SERVER_IP}`)));
+  });
+
+  it("dns-origin menolak kalau sertifikat domain app belum ada di server ini", async () => {
+    await deployApp("words", 4300);
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    const cf = fakeCloudflare({ records: [...stackfolioRecords(), ownOrigin(OTHER_IP)] });
+    const { context, fake } = dnsCtx(cf, { answers: ["PINDAH"] });
+    assert.equal(await main(["dns-origin"], context), 1);
+    assert.equal(named(cf, ORIGIN)[0]?.content, OTHER_IP);
+    assert.ok(fake.logs.some((l) => l.includes("words.stackfolio.web.id")));
+  });
+
+  it("dns-origin menolak kalau zone yang dipindah punya domain app yang belum di-deploy di sini", async () => {
+    await deployApp("words", 4300);
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    addCertificate("words.stackfolio.web.id");
+    const cf = fakeCloudflare({
+      records: [
+        ...stackfolioRecords(),
+        ownOrigin(OTHER_IP),
+        zr("c1", "CNAME", "words.stackfolio.web.id", ORIGIN, "server-platform: app words"),
+        zr("c2", "CNAME", "kata.stackfolio.web.id", ORIGIN, "server-platform: app kata"),
+      ],
+    });
+    const { context, fake } = dnsCtx(cf, { answers: ["PINDAH"] });
+    assert.equal(await main(["dns-origin"], context), 1);
+    assert.equal(named(cf, ORIGIN)[0]?.content, OTHER_IP);
+    assert.ok(fake.logs.some((l) => l.includes("kata")));
+    assert.equal(await main(["dns-origin", "--force"], dnsCtx(cf, { answers: ["PINDAH"] }).context), 0);
+    assert.equal(named(cf, ORIGIN)[0]?.content, SERVER_IP);
+  });
+
+  it("dns-origin --force melewati cek sertifikat", async () => {
+    await deployApp("words", 4300);
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    const cf = fakeCloudflare({ records: [...stackfolioRecords(), ownOrigin(OTHER_IP)] });
+    assert.equal(await main(["dns-origin", "--force"], dnsCtx(cf, { answers: ["PINDAH"] }).context), 0);
+    assert.equal(named(cf, ORIGIN)[0]?.content, SERVER_IP);
+  });
+
+  it("dns-origin: konfirmasi selain PINDAH (persis) membatalkan", async () => {
+    await deployApp("words", 4300);
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    addCertificate("words.stackfolio.web.id");
+    const cf = fakeCloudflare({ records: [...stackfolioRecords(), ownOrigin(OTHER_IP)] });
+    const { context, fake } = dnsCtx(cf, { answers: ["pindah"] });
+    assert.equal(await main(["dns-origin"], context), 1);
+    assert.equal(named(cf, ORIGIN)[0]?.content, OTHER_IP);
+    assert.ok(fake.logs.some((l) => l.includes("PINDAH")), "konfirmasi diminta");
+    assert.ok(fake.logs.some((l) => l.includes("dibatalkan")));
+  });
+
+  it("dns-origin: origin manual (tanpa penanda) tidak disentuh", async () => {
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    const cf = fakeCloudflare({ records: [...stackfolioRecords(), zr("o9", "A", ORIGIN, OTHER_IP, null)] });
+    const { context, fake } = dnsCtx(cf, { answers: ["PINDAH"] });
+    assert.equal(await main(["dns-origin"], context), 0);
+    assert.equal(named(cf, ORIGIN)[0]?.content, OTHER_IP);
+    assert.ok(fake.logs.some((l) => l.includes("Semua origin sudah mengarah ke server ini")));
+  });
+
+  it("remove menghapus record DNS milik app di zone yang origin-nya server ini", async () => {
+    await deployApp("words", 4300);
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    const cf = fakeCloudflare({ records: [...stackfolioRecords(), ownOrigin(SERVER_IP), zr("c1", "CNAME", "words.stackfolio.web.id", ORIGIN, "server-platform: app words")] });
+    assert.equal(await main(["remove", "words"], dnsCtx(cf, { answers: ["words"] }).context), 0);
+    assert.deepEqual(named(cf, "words.stackfolio.web.id"), []);
+  });
+
+  it("remove di server yang bukan origin aktif: record tetap, app tetap dihapus", async () => {
+    await deployApp("words", 4300);
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    const cf = fakeCloudflare({ records: [...stackfolioRecords(), ownOrigin(OTHER_IP), zr("c1", "CNAME", "words.stackfolio.web.id", ORIGIN, "server-platform: app words")] });
+    const { context, fake } = dnsCtx(cf, { answers: ["words"] });
+    assert.equal(await main(["remove", "words"], context), 0);
+    assert.equal(named(cf, "words.stackfolio.web.id").length, 1);
+    assert.ok(!fs.existsSync(appPaths(env.paths, "words").registration));
+    assert.ok(fake.logs.some((l) => l.includes("bukan origin aktif")));
   });
 });

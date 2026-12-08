@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { CloudflareError } from "../lib/cloudflare.js";
 import { platformPaths, realRun } from "../lib/system.js";
 
 /** @typedef {import("../lib/system.js").System} System */
@@ -143,3 +144,121 @@ export function pythonManifest(name, overrides = {}) {
 }
 
 export const PYTHON_FILES = { "vendor/tools_work/__init__.py": "\n", "vendor/gunicorn/__init__.py": "\n" };
+
+/** @typedef {import("../lib/cloudflare.js").Zone} Zone */
+/** @typedef {import("../lib/cloudflare.js").DnsRecord & { zoneId: string }} ZoneRecord */
+
+/**
+ * Cloudflare palsu di memori, dengan aturan yang sama seperti aslinya: CNAME tidak boleh
+ * berdampingan dengan record lain (A/AAAA/CNAME) di nama yang sama.
+ * @param {{ zones?: Zone[], records?: ZoneRecord[], ssl?: Record<string, string>, down?: boolean, downMessage?: string }} [opts]
+ *   ssl: mode per zoneId (default "strict"; "unreadable" = sslMode melempar 403)
+ */
+export function fakeCloudflare(opts = {}) {
+  const zones = opts.zones ?? [{ id: "z1", name: "stackfolio.web.id", status: "active" }];
+  const ssl = opts.ssl ?? {};
+  /** @type {ZoneRecord[]} */
+  const records = (opts.records ?? []).map((r) => ({ ...r }));
+  /** @type {string[]} */
+  const calls = [];
+  /** @type {string[]} */
+  const tokens = [];
+  let nextId = 1;
+  const failIfDown = () => {
+    if (opts.down) throw new CloudflareError(opts.downMessage ?? "Cloudflare tidak bisa dihubungi: connect ETIMEDOUT", 0);
+  };
+  /** @param {ZoneRecord[]} list */
+  const checkCoexist = (list) => {
+    const address = list.filter((r) => ["A", "AAAA", "CNAME"].includes(r.type));
+    for (const r of address) {
+      if (r.type === "CNAME" && address.some((o) => o !== r && o.zoneId === r.zoneId && o.name === r.name)) {
+        throw new CloudflareError("Cloudflare menolak POST (400): A, AAAA, and CNAME records with the same name cannot coexist", 400);
+      }
+    }
+  };
+  /** @param {ZoneRecord} r */
+  const strip = ({ zoneId: _zoneId, ...r }) => ({ ...r });
+
+  /** @type {import("../lib/cloudflare.js").CloudflareClient} */
+  const client = {
+    async listZones() {
+      calls.push("listZones");
+      failIfDown();
+      return zones.map((z) => ({ ...z }));
+    },
+    async sslMode(zoneId) {
+      calls.push(`sslMode ${zoneId}`);
+      failIfDown();
+      const mode = ssl[zoneId] ?? "strict";
+      if (mode === "unreadable") throw new CloudflareError("Cloudflare menolak GET (403): Unauthorized to access requested resource", 403);
+      return mode;
+    },
+    async listRecords(zoneId, filter) {
+      calls.push(`listRecords ${zoneId}`);
+      failIfDown();
+      return records
+        // Seperti Cloudflare asli: filter comment tidak peka huruf besar/kecil.
+        .filter(
+          (r) =>
+            r.zoneId === zoneId &&
+            (filter.name === undefined || r.name === filter.name) &&
+            (filter.comment === undefined || r.comment?.toLowerCase() === filter.comment.toLowerCase()) &&
+            (filter.commentPrefix === undefined || (r.comment ?? "").toLowerCase().startsWith(filter.commentPrefix.toLowerCase())),
+        )
+        .map(strip);
+    },
+    async createRecord(zoneId, record) {
+      calls.push(`createRecord ${record.type} ${record.name}`);
+      failIfDown();
+      const created = { id: `baru${nextId++}`, zoneId, ...record };
+      checkCoexist([...records, created]);
+      records.push(created);
+      return strip(created);
+    },
+    async updateRecord(zoneId, recordId, patch) {
+      calls.push(`updateRecord ${recordId}`);
+      failIfDown();
+      const record = records.find((r) => r.zoneId === zoneId && r.id === recordId);
+      if (!record) throw new CloudflareError("Cloudflare menolak PATCH (404): Record not found", 404);
+      Object.assign(record, patch);
+    },
+    async deleteRecord(zoneId, recordId) {
+      calls.push(`deleteRecord ${recordId}`);
+      failIfDown();
+      const index = records.findIndex((r) => r.zoneId === zoneId && r.id === recordId);
+      if (index < 0) throw new CloudflareError("Cloudflare menolak DELETE (404): Record not found", 404);
+      records.splice(index, 1);
+    },
+    async replaceRecords(zoneId, deleteIds, posts) {
+      calls.push(`replaceRecords ${deleteIds.join(",")}`);
+      failIfDown();
+      const kept = records.filter((r) => !(r.zoneId === zoneId && deleteIds.includes(r.id)));
+      const created = posts.map((p) => ({ id: `baru${nextId++}`, zoneId, ...p }));
+      checkCoexist([...kept, ...created]);
+      records.splice(0, records.length, ...kept, ...created);
+    },
+  };
+  return {
+    /** @param {string} apiToken */
+    factory: (apiToken) => {
+      tokens.push(apiToken);
+      return client;
+    },
+    records,
+    calls,
+    tokens,
+  };
+}
+
+/** Record email/verifikasi seperti di zone asli (nilai diganti contoh). Tidak boleh disentuh platform. */
+export function stackfolioRecords() {
+  /** @type {ZoneRecord[]} */
+  const list = [
+    { zoneId: "z1", id: "mail1", type: "CNAME", name: "brevo1._domainkey.stackfolio.web.id", content: "b1.example-dkim.test", proxied: false, comment: null },
+    { zoneId: "z1", id: "mail2", type: "CNAME", name: "brevo2._domainkey.stackfolio.web.id", content: "b2.example-dkim.test", proxied: false, comment: null },
+    { zoneId: "z1", id: "mail3", type: "TXT", name: "_dmarc.stackfolio.web.id", content: "v=DMARC1; p=none", proxied: false, comment: null },
+    { zoneId: "z1", id: "mail4", type: "TXT", name: "stackfolio.web.id", content: "brevo-code:uji", proxied: false, comment: null },
+    { zoneId: "z1", id: "mail5", type: "TXT", name: "stackfolio.web.id", content: "google-site-verification=uji", proxied: false, comment: null },
+  ];
+  return list;
+}

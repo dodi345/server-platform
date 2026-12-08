@@ -28,6 +28,7 @@ git push ──► GitHub Actions: build → tar.gz ──SSH (key khusus app)�
 | `/etc/caddy/sites/<nama>.caddy` | vhost, dibuat otomatis dari `deploy.json` |
 | `/etc/systemd/system/app@.service` | template service semua app node |
 | `/usr/local/bin/app`, `app-deploy`, `app-deploy-ssh` | perintah platform |
+| `/etc/server-platform/dns.json` | token API Cloudflare + IP server ini (root, 600), dari `app dns-setup` |
 
 ## 1. Server baru (sekali, sebagai root)
 
@@ -51,8 +52,9 @@ bash /opt/server-platform/setup/bootstrap.sh --user <nama-user>
 
 Cloudflare (sekali):
 
-1. Record wildcard `A *` → IP VM, Proxied. Semua subdomain langsung mengarah ke VM.
-2. SSL/TLS: **Full (strict)**.
+1. SSL/TLS: **Full (strict)**.
+2. Buat token API Cloudflare, lalu `sudo app dns-setup` (bagian 10). Sejak itu record DNS setiap domain di
+   `deploy.json` dibuat otomatis saat deploy; tidak ada record yang diisi tangan.
 
 ## 2. Menambah project
 
@@ -72,14 +74,15 @@ sudo app env <nama>           # isi .env di editor (nano)
 
 **d. Di GitHub, isi tiga secret** yang dicetak tadi: repo → Settings → Secrets and variables → Actions.
 
-**e. Push ke `main`.**
+**e. Push ke `main`.** Record DNS domain di `deploy.json` dibuat otomatis saat deploy (bagian 10).
 
 Kalau memakai **domain baru** (bukan `*.stackfolio.web.id`):
 
 1. Tambahkan domain itu di Cloudflare (ganti nameserver di registrar).
-2. Buat record `A @` → IP VM, dan `CNAME www` → domain itu.
-3. Set **SSL/TLS = Full (strict)**. Kalau dibiarkan "Flexible", terjadi redirect loop.
-4. Tulis domain itu di `deploy.json`, lalu push.
+2. Set **SSL/TLS = Full (strict)**. Deploy ditolak kalau masih "Flexible" atau "Off" (redirect loop).
+3. Kalau token DNS dibatasi per zone, tambahkan zone baru itu ke token. Token *All zones* tidak perlu diubah.
+4. Tulis domain itu di `deploy.json`, lalu push. Record `origin.<domain>` dan CNAME-nya dibuat otomatis. Selama
+   nameserver belum aktif, deploy memberi peringatan dan Caddy terus mencoba menerbitkan sertifikat.
 
 ## 3. `deploy.json`
 
@@ -153,6 +156,10 @@ sudo app register <nama> --rotate-key   key deploy baru (key lama langsung tidak
 sudo app remove <nama> [--purge]        cabut app (--purge: termasuk data)
 sudo app backup-setup | backup-now [nama] | backup-status       backup off-site ke R2 (bagian 7)
 sudo app backup-list <nama> | backup-verify <nama> | backup-restore <nama>
+sudo app dns-setup [--ip <ipv4>]        token Cloudflare + IP server ini (bagian 10)
+sudo app dns-status                     origin tiap zone + status record setiap domain app
+sudo app dns-sync [nama]                terapkan DNS app yang sudah di-deploy (ambil alih record A lama)
+sudo app dns-origin [--force]           pindahkan trafik ke server ini (cutover saat pindah VM)
 ```
 
 ## 5. Keamanan
@@ -173,6 +180,15 @@ sudo app backup-list <nama> | backup-verify <nama> | backup-restore <nama>
   statis ditolak kalau paketnya berisi symlink yang menunjuk ke luar release (dicek dengan path asli, termasuk
   symlink berantai lewat `..`) atau symlink rusak. Tanpa ini, paket bisa menyajikan file apa pun yang bisa dibaca
   user `caddy`, termasuk private key TLS semua domain.
+- **DNS otomatis hanya menyentuh record miliknya (v1.8).** Platform hanya mengubah atau menghapus record yang
+  kolom comment-nya persis `server-platform: origin` atau `server-platform: app <nama>`. Record email dan
+  verifikasi (MX, TXT, DKIM) tidak pernah disentuh. Satu-satunya pengecualian: record A manual yang isinya sama
+  dengan IP origin diambil alih menjadi CNAME (satu request batch, tanpa jeda).
+- **Token Cloudflare hanya di server** (`/etc/server-platform/dns.json`, root 600), tidak pernah lewat GitHub dan
+  disamarkan dari pesan error. **Output deploy tidak pernah memuat IP server atau isi record** (output itu masuk
+  log GitHub Actions); IP hanya tampil di `dns-setup`, `dns-status`, dan `dns-origin` di terminal server.
+- **Hanya server yang menjadi origin aktif yang boleh menghapus record DNS.** `remove` atau deploy di server lama
+  setelah pindah VM tidak bisa mematikan domain yang sedang dilayani server baru.
 
 ## 6. Agent (untuk panel)
 
@@ -250,7 +266,13 @@ di-reload.
 | Job deploy: `env belum diisi: X` | `sudo app env <nama>`, isi `X`, lalu Re-run job |
 | Job deploy: `crash saat start` | Lihat log yang dicetak di job, atau `sudo app logs <nama>`. Versi lama tetap jalan |
 | Job deploy: `tidak menjawab dalam 60 detik` | App tidak listen di port `deploy.json`, atau path `health` salah |
-| Browser: error 526 (Cloudflare) | Sertifikat belum terbit. Set record ke DNS only sebentar, cek `journalctl -u caddy`, lalu kembalikan ke Proxied |
+| Browser: error 526 (Cloudflare) | Sertifikat belum terbit. Cek `journalctl -u caddy` dan `sudo app dns-status`. Setelah pindah VM: salin storage sertifikat Caddy dari server lama (bagian 10) |
+| Job deploy: `DNS ditolak: … SSL/TLS masih Flexible` | Ubah SSL/TLS zone itu ke **Full (strict)** di Cloudflare, lalu Re-run job |
+| Job deploy: `DNS ditolak: … zone belum ada di akun Cloudflare` | Tambahkan domainnya di Cloudflare dan ganti nameserver; cek juga token mencakup zone itu |
+| Job deploy: `DNS ditolak: … sudah punya record … yang tidak dibuat platform` | Hapus record itu di Cloudflare (atau ubah jadi CNAME ke `origin.<zone>`), lalu Re-run job. **Di server pengganti saat pindah VM: jangan dihapus**; jalankan `dns-setup` + `dns-sync` di server lama dulu (bagian 10) |
+| Job deploy: `[dns] ⚠ token Cloudflare tidak melihat zone apa pun` | Izin token berubah. Perbaiki token (bagian 10), lalu `sudo app dns-setup` dan `sudo app dns-sync` |
+| Job deploy: `[dns] ⚠ Cloudflare tidak bisa dihubungi …` | App tetap ter-deploy; DNS belum dicek. Jalankan `sudo app dns-sync <nama>` |
+| Job deploy: `[dns] ⚠ origin.<zone> mengarah ke server lain` | Wajar di server pengganti sebelum cutover. Pindahkan trafik: `sudo app dns-origin` |
 | Browser: "too many redirects" | SSL/TLS domain di Cloudflare masih Flexible; ubah ke **Full (strict)** |
 | `Permission denied (publickey)` di job | Secret `DEPLOY_SSH_KEY` salah atau key sudah di-rotate |
 | `Host key verification failed` di job | Server di-install ulang: `sudo app register <nama> --rotate-key` lalu perbarui ketiga secret |
@@ -259,6 +281,49 @@ di-reload.
 | Job deploy: `backup: field tidak dikenal` | Platform di server masih versi lama; perbarui platform dulu (bagian 8) |
 | Job deploy: `type: harus "node" atau "static"` | App python butuh platform v1.6; perbarui platform dulu (bagian 8) |
 | Job deploy: `deploy.json minta Python 3.x, server …` | Samakan `python` di deploy.json dengan `python3 --version` di server |
+
+## 10. DNS Cloudflare otomatis (v1.8)
+
+Setiap deploy memastikan domain di `deploy.json` punya record di Cloudflare. IP server hanya ada di **satu record
+per zone**:
+
+```
+lajur.stackfolio.web.id    CNAME → origin.stackfolio.web.id   proxied, comment "server-platform: app lajur"
+stackfolio.web.id          CNAME → origin.stackfolio.web.id   (CNAME di apex boleh; Cloudflare meratakannya)
+origin.stackfolio.web.id   A     → <IP server>                proxied, comment "server-platform: origin"
+```
+
+**Pemasangan (sekali per server):**
+
+1. Cloudflare → My Profile → API Tokens → Create Token (Custom). Izin: `Zone → Zone: Read`,
+   `Zone → DNS: Edit`, `Zone → Zone Settings: Read`. Zone Resources: *All zones from an account* supaya domain
+   baru langsung bisa dipakai; atau pilih zone tertentu (lebih ketat, tapi token harus diedit setiap ada domain
+   baru).
+2. `sudo app dns-setup`: tempel token (tidak tampil), lalu konfirmasi IP publik yang terdeteksi (atau
+   `--ip <ipv4>`). Tidak ada record yang diubah di langkah ini.
+3. `sudo app dns-sync`: record A lama yang diisi tangan untuk app platform diambil alih menjadi CNAME ke origin.
+   Cek hasilnya dengan `sudo app dns-status`.
+
+Subdomain yang **bukan app platform** tapi dilayani server ini: ubah sekali secara manual menjadi CNAME ke
+`origin.<zone>` tanpa comment. Platform tidak menyentuhnya, tapi subdomain itu ikut pindah saat cutover.
+
+**Saat deploy:** bentrok (record buatan orang lain di nama itu, SSL Flexible/Off, zone tidak ada) → deploy
+**ditolak** sebelum app disentuh. Cloudflare tidak bisa dihubungi → deploy **tetap jalan** dengan peringatan;
+ulangi dengan `sudo app dns-sync <nama>`. Domain yang dibuang dari `deploy.json` dihapus record-nya setelah
+deploy berhasil. Rollback tidak memanggil Cloudflare.
+
+**Pindah VM:**
+
+0. **Server lama dulu:** `sudo app dns-setup` + `sudo app dns-sync`, lalu pastikan `sudo app dns-status` semuanya
+   `ok`. Kalau langkah ini dilewati, deploy di server baru ditolak karena record A lama. **Jangan** menghapus
+   record itu dari server baru: origin akan dibuat dengan IP baru dan trafik pindah sebelum data dipulihkan.
+1. Server baru: pasang platform, `sudo app dns-setup` (IP baru), register + deploy semua app, pulihkan data.
+   Deploy di sini **tidak** memindahkan trafik (origin tidak diubah; muncul peringatan "server lain").
+2. Salin storage sertifikat Caddy dari server lama (`/var/lib/caddy/.local/share/caddy`, milik user `caddy`).
+   Sebelum cutover server baru tidak bisa menerbitkan sertifikat sendiri, karena challenge dijawab server lama.
+3. Cutover: `sudo app dns-origin` di server baru, ketik `PINDAH`. Perintah ini menolak kalau sertifikat domain
+   app belum ada, atau kalau zone itu punya domain app yang belum di-deploy di server ini (`--force` untuk tetap
+   lanjut). Batal pindah: jalankan `sudo app dns-origin` di server lama.
 
 ## Pengembangan
 

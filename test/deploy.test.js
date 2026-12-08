@@ -5,15 +5,18 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { main } from "../lib/cli.js";
 import { DeployError, deploy, KEEP_RELEASES, releaseName, rollback } from "../lib/deploy.js";
+import { writeDnsConfig } from "../lib/dns.js";
 import { appPaths, readState } from "../lib/registry.js";
 import {
   createTestEnv,
+  fakeCloudflare,
   fakeSystem,
   makeArchive,
   NODE_FILES,
   nodeManifest,
   PYTHON_FILES,
   pythonManifest,
+  stackfolioRecords,
 } from "./helpers.js";
 
 /** @type {ReturnType<typeof createTestEnv>} */
@@ -328,5 +331,117 @@ describe("deploy situs statis", () => {
 describe("releaseName", () => {
   it("waktu UTC + 12 karakter sha", () => {
     assert.equal(releaseName(new Date("2026-11-24T10:05:09.000Z"), SHA1), "20261124100509-a1b2c3d4e5f6");
+  });
+});
+
+describe("deploy + DNS Cloudflare", () => {
+  const TOKEN = "cf-token-rahasia-123";
+  const SERVER_IP = "203.0.113.10";
+
+  /** @param {NonNullable<Parameters<typeof fakeCloudflare>[0]>} [opts] */
+  function setupDns(opts = {}) {
+    writeDnsConfig(env.paths, { apiToken: TOKEN, originIp: SERVER_IP });
+    return fakeCloudflare({ records: stackfolioRecords(), ...opts });
+  }
+
+  /**
+   * @param {string} sha
+   * @param {string[]} domains
+   * @param {ReturnType<typeof fakeSystem>} fake
+   * @param {ReturnType<typeof fakeCloudflare>} cf
+   */
+  function runDns(sha, domains, fake, cf) {
+    const archive = makeArchive(env.root, nodeManifest("words", { domains }), NODE_FILES);
+    return deploy({ paths: env.paths, sys: fake.sys, name: "words", sha, archive, healthTimeoutMs: 5_000, stableMs: 0, cloudflare: cf.factory });
+  }
+
+  /** @param {ReturnType<typeof fakeCloudflare>} cf @param {string} name */
+  const has = (cf, name) => cf.records.some((r) => r.name === name && r.type === "CNAME" && r.comment === "server-platform: app words");
+
+  /** @param {ReturnType<typeof fakeSystem>} fake */
+  const assertCleanLogs = (fake) => {
+    const text = fake.logs.join("\n");
+    assert.ok(!text.includes(SERVER_IP) && !text.includes(TOKEN), text);
+  };
+
+  it("deploy pertama membuat CNAME domain app, log tanpa IP dan token", async () => {
+    await register("words");
+    const cf = setupDns();
+    const fake = fakeSystem();
+    await runDns(SHA1, ["words.stackfolio.web.id"], fake, cf);
+    assert.ok(has(cf, "words.stackfolio.web.id"));
+    assert.equal(readState(appPaths(env.paths, "words"), "words").current?.sha, SHA1);
+    assert.ok(fake.logs.some((l) => l.includes("[dns] words.stackfolio.web.id: dibuat")));
+    assertCleanLogs(fake);
+  });
+
+  it("SSL Flexible menolak deploy sebelum app disentuh; versi lama tetap aktif", async () => {
+    await register("words");
+    /** @type {Record<string, string>} */
+    const ssl = { z1: "strict" };
+    const cf = setupDns({ ssl });
+    await runDns(SHA1, ["words.stackfolio.web.id"], fakeSystem(), cf);
+    ssl.z1 = "flexible";
+    const fake = fakeSystem();
+    await assert.rejects(runDns(SHA2, ["words.stackfolio.web.id", "baru.stackfolio.web.id"], fake, cf), (/** @type {unknown} */ err) => err instanceof DeployError && /flexible/i.test(err.message));
+    assert.ok(!fake.calls.some((c) => c.startsWith("systemctl restart")));
+    const app = appPaths(env.paths, "words");
+    assert.equal(fs.readdirSync(app.releases).length, 1);
+    assert.equal(readState(app, "words").current?.sha, SHA1);
+    assert.ok(!has(cf, "baru.stackfolio.web.id"));
+  });
+
+  it("Cloudflare tidak bisa dihubungi: deploy tetap jalan, dengan peringatan dns-sync", async () => {
+    await register("words");
+    const cf = setupDns({ down: true });
+    const fake = fakeSystem();
+    await runDns(SHA1, ["words.stackfolio.web.id"], fake, cf);
+    assert.equal(readState(appPaths(env.paths, "words"), "words").current?.sha, SHA1);
+    assert.ok(fake.logs.some((l) => l.includes("sudo app dns-sync words")));
+    assertCleanLogs(fake);
+  });
+
+  it("tanpa dns.json: deploy seperti biasa, satu baris info", async () => {
+    await register("words");
+    const cf = fakeCloudflare();
+    const fake = fakeSystem();
+    await runDns(SHA1, ["words.stackfolio.web.id"], fake, cf);
+    assert.equal(readState(appPaths(env.paths, "words"), "words").current?.sha, SHA1);
+    assert.ok(fake.logs.some((l) => l.includes("belum diatur")));
+    assert.deepEqual(cf.calls, []);
+  });
+
+  it("domain yang dibuang dari deploy.json: record-nya dihapus setelah deploy berhasil", async () => {
+    await register("words");
+    const cf = setupDns();
+    await runDns(SHA1, ["words.stackfolio.web.id", "kata.stackfolio.web.id"], fakeSystem(), cf);
+    assert.ok(has(cf, "kata.stackfolio.web.id"));
+    const fake = fakeSystem();
+    await runDns(SHA2, ["words.stackfolio.web.id"], fake, cf);
+    assert.ok(!has(cf, "kata.stackfolio.web.id"));
+    assert.ok(has(cf, "words.stackfolio.web.id"));
+    assertCleanLogs(fake);
+  });
+
+  it("deploy gagal health check: record baru tetap ada, record lama tidak dihapus", async () => {
+    await register("words");
+    const cf = setupDns();
+    await runDns(SHA1, ["words.stackfolio.web.id", "kata.stackfolio.web.id"], fakeSystem(), cf);
+    const failing = fakeSystem({ health: () => 500 });
+    await assert.rejects(runDns(SHA2, ["words.stackfolio.web.id", "baru.stackfolio.web.id"], failing, cf));
+    assert.ok(has(cf, "baru.stackfolio.web.id"));
+    assert.ok(has(cf, "kata.stackfolio.web.id"));
+  });
+
+  it("rollback tidak memanggil Cloudflare; domain yang kembali diberi saran dns-sync", async () => {
+    await register("words");
+    const cf = setupDns();
+    await runDns(SHA1, ["words.stackfolio.web.id", "kata.stackfolio.web.id"], fakeSystem(), cf);
+    await runDns(SHA2, ["words.stackfolio.web.id"], fakeSystem(), cf);
+    const before = cf.calls.length;
+    const fake = fakeSystem();
+    await rollback({ paths: env.paths, sys: fake.sys, name: "words", healthTimeoutMs: 5_000, stableMs: 0, cloudflare: cf.factory });
+    assert.equal(cf.calls.length, before);
+    assert.ok(fake.logs.some((l) => l.includes("kata.stackfolio.web.id") && l.includes("sudo app dns-sync words")));
   });
 });
