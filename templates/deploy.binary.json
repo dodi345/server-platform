@@ -1,0 +1,11 @@
+{
+  "name": "api",
+  "type": "binary",
+  "go": "1.27",
+  "domains": ["api.example.com"],
+  "build": "CGO_ENABLED=0 go build -o api ./cmd/api",
+  "package": ["api"],
+  "port": 4900,
+  "start": ["./api", "--port", "4900"],
+  "health": "/health"
+}

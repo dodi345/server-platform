@@ -3,17 +3,22 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { execArgs, main } from "../lib/cli.js";
+import { execArgs, logsArgs, main } from "../lib/cli.js";
 import { deploy } from "../lib/deploy.js";
 import { readDnsConfig, writeDnsConfig } from "../lib/dns.js";
 import { appPaths } from "../lib/registry.js";
+import { PHP_BUILDS } from "../lib/runtime-sources.js";
 import {
+  BINARY_FILES,
+  binaryManifest,
   createTestEnv,
   fakeCloudflare,
   fakeSystem,
   makeArchive,
   NODE_FILES,
   nodeManifest,
+  PHP_FILES,
+  phpManifest,
   PYTHON_FILES,
   pythonManifest,
   stackfolioRecords,
@@ -170,6 +175,32 @@ describe("app exec", () => {
       "flask",
       "routes",
     ]);
+  });
+
+  it("exec app php: php → pembungkus php versi app, PHP_BINARY untuk proses anak PHP", async () => {
+    await main(["register", "toko"], ctx().context);
+    const archive = makeArchive(env.root, phpManifest("toko", { php_ini: "config/php" }), { ...PHP_FILES, "config/php/a.ini": "x=1\n" });
+    await deploy({ paths: env.paths, sys: fakeSystem().sys, name: "toko", sha: "a1b2c3d", archive, stableMs: 0 });
+    const app = appPaths(env.paths, "toko");
+    const args = execArgs(env.paths, "toko", ["php", "artisan", "migrate"], false);
+    assert.deepEqual(args.slice(args.indexOf("--") - 2), [
+      `--setenv=PHP_BINARY=${env.paths.runtimes}/php/8.4/php`,
+      `--setenv=PHP_INI_SCAN_DIR=:${app.current}/config/php`,
+      "--",
+      `${env.paths.runtimes}/php/8.4/php`,
+      "artisan",
+      "migrate",
+    ]);
+  });
+
+  it("exec app binary: perintah biasa (ls) tidak diubah jadi file di release; ./program tetap di release", async () => {
+    await main(["register", "api"], ctx().context);
+    const archive = makeArchive(env.root, binaryManifest("api"), BINARY_FILES, {}, { api: 0o755 });
+    await deploy({ paths: env.paths, sys: fakeSystem().sys, name: "api", sha: "a1b2c3d", archive, stableMs: 0 });
+    const app = appPaths(env.paths, "api");
+    const after = (/** @type {string[]} */ args) => args.slice(args.indexOf("--") + 1);
+    assert.deepEqual(after(execArgs(env.paths, "api", ["ls", "-la"], false)), ["ls", "-la"]);
+    assert.deepEqual(after(execArgs(env.paths, "api", ["./api", "--version"], false)), [`${app.current}/api`, "--version"]);
   });
 
   it("tanpa perintah / app belum deploy ditolak", async () => {
@@ -431,5 +462,97 @@ describe("perintah DNS (dns-setup, dns-status, dns-sync, dns-origin, remove)", (
     assert.equal(named(cf, "words.stackfolio.web.id").length, 1);
     assert.ok(!fs.existsSync(appPaths(env.paths, "words").registration));
     assert.ok(fake.logs.some((l) => l.includes("bukan origin aktif")));
+  });
+});
+
+describe("worker di CLI", () => {
+  const QUEUE = { queue: { start: ["php", "artisan", "queue:work"] } };
+  async function deployToko() {
+    await main(["register", "toko"], ctx().context);
+    const archive = makeArchive(env.root, phpManifest("toko", { workers: QUEUE }), PHP_FILES);
+    await deploy({ paths: env.paths, sys: fakeSystem().sys, name: "toko", sha: "a1b2c3d", archive, stableMs: 0 });
+  }
+  const dropInDir = () => path.join(env.paths.systemdDir, "app-worker@toko:queue.service.d");
+
+  it("remove menghentikan dan membersihkan worker", async () => {
+    await deployToko();
+    assert.ok(fs.existsSync(dropInDir()));
+    const { fake, context } = ctx(undefined, "toko");
+    assert.equal(await main(["remove", "toko"], context), 0);
+    assert.equal(fs.existsSync(dropInDir()), false);
+    const stop = fake.calls.indexOf("systemctl disable --now --quiet app-worker@toko:queue.service");
+    assert.ok(stop >= 0 && stop < fake.calls.indexOf("systemctl disable --now --quiet app@toko.service"), fake.calls.join("\n"));
+  });
+
+  it("logs --worker memakai unit worker; worker tak dikenal ditolak", async () => {
+    await deployToko();
+    assert.deepEqual(logsArgs(env.paths, "toko", { count: "50", follow: false, worker: "queue" }), [
+      "-u",
+      "app-worker@toko:queue.service",
+      "--no-pager",
+      "-o",
+      "short-iso",
+      "-n",
+      "50",
+    ]);
+    assert.equal(logsArgs(env.paths, "toko", { count: "100", follow: true, worker: null })[1], "app@toko.service");
+    const bad = ctx();
+    assert.equal(await main(["logs", "toko", "--worker", "hantu"], bad.context), 1);
+    assert.match(bad.fake.logs.join("\n"), /worker "hantu" tidak ada/);
+  });
+
+  it("status menampilkan worker", async () => {
+    await deployToko();
+    const { fake, context } = ctx();
+    assert.equal(await main(["status", "toko"], context), 0);
+    const info = JSON.parse(fake.logs[0] ?? "{}");
+    assert.deepEqual(info.workers, [{ name: "queue", status: "active" }]);
+  });
+});
+
+describe("app runtime", () => {
+  /** @type {typeof fetch} */
+  const noNetwork = async (input) => {
+    throw new Error(`test tidak boleh mengunduh: ${String(input)}`);
+  };
+
+  it("runtime add dengan bahasa tak dikenal → pesan error dan kode 1", async () => {
+    const { fake, context } = ctx();
+    assert.equal(await main(["runtime", "add", "ruby", "3.3"], { ...context, fetch: noNetwork }), 1);
+    assert.deepEqual(fake.logs, ["✗ bahasa tidak dikenal: ruby"]);
+  });
+
+  it("runtime ensure --runtime none di server baru: setup.json kosong, tanpa unduhan", async () => {
+    const { fake, context } = ctx();
+    assert.equal(await main(["runtime", "ensure", "--runtime", "none"], { ...context, fetch: noNetwork }), 0);
+    assert.deepEqual(JSON.parse(fs.readFileSync(env.paths.setupConfig, "utf8")), { runtimes: [] });
+    assert.match(fake.logs.join("\n"), /Runtime tercatat: \(tidak ada\)/);
+  });
+
+  it("runtime update php: build yang dikunci sudah terpasang → arahkan ke update platform, bukan 'sudah terbaru'", async () => {
+    const { full } = /** @type {{ full: string }} */ (PHP_BUILDS["8.6"]);
+    const dir = path.join(env.paths.runtimes, "php");
+    fs.mkdirSync(path.join(dir, full), { recursive: true });
+    fs.writeFileSync(path.join(dir, full, "frankenphp"), "", { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, full, "php"), "", { mode: 0o755 });
+    fs.symlinkSync(full, path.join(dir, "8.6"));
+    const { fake, context } = ctx();
+    assert.equal(await main(["runtime", "update", "php", "8.6"], { ...context, fetch: noNetwork }), 0);
+    assert.deepEqual(fake.logs, [
+      `✓ PHP 8.6 sudah memakai build terbaru yang dikunci platform ini (${full}); patch PHP/FrankenPHP baru datang lewat ` +
+        "update platform (git pull && sudo bash setup/install.sh), lalu sudo app runtime update php 8.6",
+    ]);
+  });
+
+  it("runtime list: tabel bahasa, versi, terpasang, dipakai", async () => {
+    const { fake, context } = ctx();
+    assert.equal(await main(["runtime", "ensure", "--runtime", "python:3.12,go"], { ...context, fetch: noNetwork }), 0);
+    fake.logs.length = 0;
+    assert.equal(await main(["runtime", "list"], context), 0);
+    assert.deepEqual(fake.logs, [
+      "BAHASA  VERSI  TERPASANG  DIPAKAI",
+      "python  3.12   3.12.3     -",
+      "go      -      -          -",
+    ]);
   });
 });

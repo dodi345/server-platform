@@ -4,7 +4,10 @@ import { describe, it } from "node:test";
 import { checkEnvFile, missingEnv } from "../lib/envfile.js";
 import { authorizedKeyLine, hostKeyValue, withoutAppKey } from "../lib/keys.js";
 import { parseManifest } from "../lib/manifest.js";
-import { renderCaddySite, renderSystemdDropIn, runtimeBin } from "../lib/render.js";
+import { readFileSync } from "node:fs";
+import { appPaths } from "../lib/registry.js";
+import { renderCaddySite, renderFrankenphpConfig, renderSystemdDropIn, renderWorkerDropIn } from "../lib/render.js";
+import { resolveCommand, serviceArgv } from "../lib/runtime.js";
 import { platformPaths } from "../lib/system.js";
 import { nodeManifest, pythonManifest } from "./helpers.js";
 
@@ -94,7 +97,7 @@ describe("renderSystemdDropIn", () => {
     const m = parseManifest(nodeManifest("words", { start: ["node", "dist/bot/index.js"], memory: "256M" }));
     if (m.type !== "node") throw new Error("node");
     assert.equal(
-      renderSystemdDropIn(m, "/usr/bin/node"),
+      renderSystemdDropIn(m, ["/usr/bin/node", "dist/bot/index.js"], appPaths(platformPaths("/"), "words"), platformPaths("/")),
       '# server-platform: dibuat otomatis dari deploy.json app "words". Jangan diedit manual.\n[Service]\nExecStart=/usr/bin/node dist/bot/index.js\nMemoryMax=256M\n',
     );
   });
@@ -102,13 +105,135 @@ describe("renderSystemdDropIn", () => {
   it("app python: python3.<versi>, PYTHONPATH=vendor, log tanpa buffer, tanpa .pyc, arena malloc dibatasi", () => {
     const m = parseManifest(pythonManifest("tools", { start: ["python", "-m", "gunicorn", "--workers", "1", "x.wsgi:app"] }));
     if (m.type !== "python") throw new Error("python");
-    const bin = runtimeBin(platformPaths(), m);
+    const bin = `${platformPaths().pythonPrefix}3.12`;
     assert.equal(bin, "/usr/bin/python3.12");
     assert.equal(
-      renderSystemdDropIn(m, bin),
+      renderSystemdDropIn(m, [bin, "-m", "gunicorn", "--workers", "1", "x.wsgi:app"], appPaths(platformPaths("/"), "tools"), platformPaths("/")),
       '# server-platform: dibuat otomatis dari deploy.json app "tools". Jangan diedit manual.\n[Service]\nExecStart=/usr/bin/python3.12 -m gunicorn --workers 1 x.wsgi:app\nEnvironment=PYTHONPATH=vendor PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 MALLOC_ARENA_MAX=2\nMemoryMax=300M\n',
     );
     assert.match(renderCaddySite(m, "/srv/apps/tools/current"), /reverse_proxy 127\.0\.0\.1:4700 \{/);
+  });
+});
+
+const PHP = {
+  name: "toko",
+  type: "php",
+  php: "8.4",
+  domains: ["toko.example.com"],
+  build: "composer install --no-dev",
+  package: ["app", "public"],
+  root: "public",
+  port: 4800,
+  memory: "256M",
+};
+const BINARY = {
+  name: "api",
+  type: "binary",
+  domains: ["api.example.com"],
+  build: "go build -o api ./cmd/api",
+  package: ["api"],
+  port: 4900,
+  start: ["./api", "--port", "4900"],
+};
+const HDR = (/** @type {string} */ n) => `# server-platform: dibuat otomatis dari deploy.json app "${n}". Jangan diedit manual.\n`;
+
+describe("renderSystemdDropIn: runtime pilihan", () => {
+  const paths = platformPaths("/");
+  it("drop-in app node memakai runtime di /opt/runtimes", () => {
+    const m = parseManifest(nodeManifest("words", { start: ["node", "dist/server.js"], memory: "256M" }));
+    if (m.type !== "node") throw new Error("node");
+    const argv = serviceArgv(paths, "/srv/apps/words/current", m);
+    assert.equal(
+      renderSystemdDropIn(m, argv, appPaths(paths, "words"), paths),
+      `${HDR("words")}[Service]\nExecStart=/opt/runtimes/node/24/bin/node dist/server.js\nMemoryMax=256M\n`,
+    );
+  });
+
+  it("drop-in app php mode root: frankenphp run + XDG di shared + PHP_BINARY", () => {
+    const m = parseManifest(PHP);
+    if (m.type !== "php") throw new Error("php");
+    const app = appPaths(paths, "toko");
+    const argv = serviceArgv(paths, app.current, m);
+    assert.equal(
+      renderSystemdDropIn(m, argv, app, paths),
+      `${HDR("toko")}[Service]\nExecStart=/opt/runtimes/php/8.4/frankenphp run --config /srv/apps/toko/current/.server-platform/frankenphp.caddy --adapter caddyfile\nEnvironment=PHP_BINARY=/opt/runtimes/php/8.4/php\nEnvironment=XDG_CONFIG_HOME=/srv/apps/toko/shared/.frankenphp XDG_DATA_HOME=/srv/apps/toko/shared/.frankenphp\nMemoryMax=256M\n`,
+    );
+  });
+
+  it("drop-in app php mode start: ExecStart dan PHP_BINARY = pembungkus php di symlink versi", () => {
+    // Proses anak PHP (Laravel schedule:work, queue:listen) dijalankan Symfony lewat getenv("PHP_BINARY");
+    // binary frankenphp sendiri menolak "<file>.php" sebagai argumen.
+    const m = parseManifest({ ...PHP, root: undefined, start: ["php", "server.php"] });
+    if (m.type !== "php") throw new Error("php");
+    const app = appPaths(paths, "toko");
+    assert.equal(
+      renderSystemdDropIn(m, serviceArgv(paths, app.current, m), app, paths),
+      `${HDR("toko")}[Service]\nExecStart=/opt/runtimes/php/8.4/php server.php\nEnvironment=PHP_BINARY=/opt/runtimes/php/8.4/php\nMemoryMax=256M\n`,
+    );
+  });
+
+  it("drop-in app php dengan php_ini: PHP_INI_SCAN_DIR", () => {
+    const m = parseManifest({ ...PHP, php_ini: "php" });
+    if (m.type !== "php") throw new Error("php");
+    const app = appPaths(paths, "toko");
+    const out = renderSystemdDropIn(m, serviceArgv(paths, app.current, m), app, paths);
+    assert.match(out, /^Environment=PHP_INI_SCAN_DIR=:\/srv\/apps\/toko\/current\/php$/m);
+  });
+
+  it("drop-in app binary: path absolut di current", () => {
+    const m = parseManifest(BINARY);
+    if (m.type !== "binary") throw new Error("binary");
+    const app = appPaths(paths, "api");
+    const out = renderSystemdDropIn(m, serviceArgv(paths, app.current, m), app, paths);
+    assert.equal(out, `${HDR("api")}[Service]\nExecStart=/srv/apps/api/current/api --port 4900\nMemoryMax=300M\n`);
+  });
+
+  it("drop-in worker: user, folder kerja, env, shared, memory worker; php lewat pembungkus + PHP_BINARY", () => {
+    const m = parseManifest({ ...PHP, workers: { queue: { start: ["php", "artisan", "schedule:work"], memory: "128M" } } });
+    if (m.type !== "php") throw new Error("php");
+    const app = appPaths(paths, "toko");
+    const w = m.workers[0];
+    if (w === undefined) throw new Error("worker");
+    assert.equal(
+      renderWorkerDropIn(m, w, resolveCommand(paths, app.current, m, w.start), app, paths),
+      `${HDR("toko")}[Service]\nUser=app-toko\nGroup=app-toko\nWorkingDirectory=/srv/apps/toko/current\nEnvironmentFile=/srv/apps/toko/shared/.env\nReadWritePaths=/srv/apps/toko/shared\nExecStart=/opt/runtimes/php/8.4/php artisan schedule:work\nEnvironment=PHP_BINARY=/opt/runtimes/php/8.4/php\nEnvironment=XDG_CONFIG_HOME=/srv/apps/toko/shared/.frankenphp XDG_DATA_HOME=/srv/apps/toko/shared/.frankenphp\nMemoryMax=128M\n`,
+    );
+  });
+
+  it("config FrankenPHP: tanpa admin, tanpa HTTPS, root di current", () => {
+    const m = parseManifest(PHP);
+    if (m.type !== "php") throw new Error("php");
+    const out = renderFrankenphpConfig(m, "/srv/apps/toko/current");
+    assert.match(out, /admin off/);
+    assert.match(out, /auto_https off/);
+    assert.match(out, /persist_config off/);
+    assert.match(out, /^\tfrankenphp$/m);
+    assert.match(out, /root \* \/srv\/apps\/toko\/current\/public/);
+    assert.match(out, /php_server/);
+  });
+
+  it("config FrankenPHP: semua Host dilayani (Caddy utama meneruskan Host domain), hanya di 127.0.0.1", () => {
+    const m = parseManifest(PHP);
+    if (m.type !== "php") throw new Error("php");
+    const out = renderFrankenphpConfig(m, "/srv/apps/toko/current");
+    // Alamat situs "http://127.0.0.1:4800" = matcher Host 127.0.0.1 dan listen di semua interface:
+    // request dari reverse_proxy (Host: toko.example.com) dijawab 200 kosong. Dicek dengan FrankenPHP 1.14.0.
+    assert.match(out, /^http:\/\/:4800 \{\n\tbind 127\.0\.0\.1\n/m);
+    assert.doesNotMatch(out, /http:\/\/127\.0\.0\.1:4800/);
+  });
+
+  it("template app-worker@.service: Restart=always, user cadangan nobody, tanpa ExecStart", () => {
+    const t = readFileSync(new URL("../systemd/app-worker@.service", import.meta.url), "utf8");
+    assert.match(t, /^Restart=always$/m);
+    assert.match(t, /^User=nobody$/m);
+    assert.match(t, /^ProtectSystem=strict$/m);
+    assert.match(t, /^Environment=NODE_ENV=production$/m);
+    assert.doesNotMatch(t, /^ExecStart=/m);
+  });
+
+  it("template app@.service tetap memberi NODE_ENV=production", () => {
+    const t = readFileSync(new URL("../systemd/app@.service", import.meta.url), "utf8");
+    assert.match(t, /^Environment=NODE_ENV=production$/m);
   });
 });
 

@@ -4,16 +4,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { main } from "../lib/cli.js";
-import { DeployError, deploy, KEEP_RELEASES, releaseName, rollback } from "../lib/deploy.js";
+import { DeployError, deploy, KEEP_RELEASES, releaseName, restartApp, rollback } from "../lib/deploy.js";
 import { writeDnsConfig } from "../lib/dns.js";
 import { appPaths, readState } from "../lib/registry.js";
 import {
   createTestEnv,
   fakeCloudflare,
+  BINARY_FILES,
+  binaryManifest,
   fakeSystem,
   makeArchive,
   NODE_FILES,
   nodeManifest,
+  PHP_FILES,
+  phpManifest,
   PYTHON_FILES,
   pythonManifest,
   stackfolioRecords,
@@ -91,7 +95,7 @@ describe("deploy app node", () => {
     assert.match(release, /^releases\/\d{14}-a1b2c3d4e5f6$/);
     assert.equal(fs.readlinkSync(path.join(app.dir, release, "data")), "../../shared/data");
     assert.ok(fs.statSync(path.join(app.shared, "data")).isDirectory());
-    assert.match(fs.readFileSync(app.dropIn, "utf8"), /^ExecStart=\/usr\/bin\/node dist\/server\.js$/m);
+    assert.ok(fs.readFileSync(app.dropIn, "utf8").includes(`ExecStart=${env.paths.runtimes}/node/24/bin/node dist/server.js`));
     assert.match(fs.readFileSync(app.site, "utf8"), /^words\.stackfolio\.web\.id \{$/m);
     assert.ok(fake.calls.includes("systemctl restart app@words.service"));
     assert.ok(fake.calls.includes("systemctl reload caddy"));
@@ -156,9 +160,10 @@ describe("deploy app node", () => {
     const cases = /** @type {[Record<string, unknown>, Record<string, string>, RegExp, object?][]} */ ([
       [nodeManifest("lain"), NODE_FILES, /app "words"/],
       [nodeManifest("words", { required_env: ["LLM_API_KEY"] }), NODE_FILES, /env belum diisi: LLM_API_KEY/],
-      [nodeManifest("words"), NODE_FILES, /Node 24, server punya v22/, { nodeVersion: "v22.1.0" }],
+      [nodeManifest("words"), NODE_FILES, /server belum punya Node 24\. Jalankan: sudo app runtime add node 24/, { nodeVersion: "v22.1.0" }],
       [nodeManifest("words"), { ...NODE_FILES, "data/app.db": "x" }, /folder "data" ada di paket/],
       [nodeManifest("words", { start: ["node", "dist/tidak-ada.js"] }), NODE_FILES, /tidak ada di paket/],
+      [nodeManifest("words"), { ...NODE_FILES, ".server-platform/x": "x" }, /"\.server-platform" dipakai platform, tidak boleh ada di paket/],
     ]);
     for (const [manifest, files, message, options] of cases) {
       const fake = fakeSystem(options);
@@ -229,6 +234,136 @@ describe("rollback", () => {
   });
 });
 
+describe("deploy app php", () => {
+  it("mode root: config FrankenPHP di release, ExecStart frankenphp run", async () => {
+    await register("toko");
+    const fake = fakeSystem();
+    await run("toko", SHA1, phpManifest("toko"), fake, PHP_FILES);
+    const app = appPaths(env.paths, "toko");
+    const config = path.join(app.current, ".server-platform", "frankenphp.caddy");
+    assert.ok(fs.existsSync(config));
+    assert.ok(fs.statSync(config).mode & 0o004);
+    const dropIn = fs.readFileSync(app.dropIn, "utf8");
+    assert.ok(dropIn.includes(`ExecStart=${env.paths.runtimes}/php/8.4/frankenphp run --config ${app.current}/.server-platform/frankenphp.caddy`));
+    assert.ok(dropIn.includes(`Environment=PHP_BINARY=${env.paths.runtimes}/php/8.4/php\n`), dropIn);
+    assert.ok(fake.calls.includes("systemctl restart app@toko.service"));
+    // Versi PHP dicek lewat pembungkus php yang juga dipakai ExecStart/PHP_BINARY.
+    assert.ok(fake.calls.includes(`${env.paths.runtimes}/php/8.4/php -r echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;`), fake.calls.join("\n"));
+  });
+
+  it("tanpa public/index.php ditolak", async () => {
+    await register("toko");
+    await assert.rejects(run("toko", SHA1, phpManifest("toko"), fakeSystem(), { artisan: "<?php\n" }), /tidak ada public\/index\.php di paket/);
+  });
+
+  it("php_ini harus folder di paket", async () => {
+    await register("toko");
+    await assert.rejects(run("toko", SHA1, phpManifest("toko", { php_ini: "config/php" }), fakeSystem(), PHP_FILES), /config\/php/);
+    await run("toko", SHA2, phpManifest("toko", { php_ini: "config/php" }), fakeSystem(), { ...PHP_FILES, "config/php/a.ini": "x=1\n" });
+  });
+
+  it("PHP belum terpasang → pesan berisi perintah runtime add", async () => {
+    await register("toko");
+    const fake = fakeSystem({ phpVersion: null });
+    await assert.rejects(run("toko", SHA1, phpManifest("toko"), fake, PHP_FILES), /server belum punya PHP 8\.4\. Jalankan: sudo app runtime add php 8\.4/);
+    assert.ok(!fake.calls.some((c) => c.startsWith("systemctl restart")));
+  });
+
+  it("pembungkus php tidak ada/tidak jalan (walau frankenphp ada) → deploy ditolak dengan perintah runtime add", async () => {
+    await register("toko");
+    const fake = fakeSystem({
+      runHook: (cmd) => (cmd.endsWith("/php/8.4/php") ? { status: 127, stdout: "", stderr: `${cmd}: not found` } : undefined),
+    });
+    await assert.rejects(run("toko", SHA1, phpManifest("toko"), fake, PHP_FILES), /server belum punya PHP 8\.4\. Jalankan: sudo app runtime add php 8\.4/);
+    assert.ok(!fake.calls.some((c) => c.startsWith("systemctl restart")));
+  });
+
+  it("versi PHP beda ditolak", async () => {
+    await register("toko");
+    await assert.rejects(run("toko", SHA1, phpManifest("toko"), fakeSystem({ phpVersion: "8.3" }), PHP_FILES), /server belum punya PHP 8\.4/);
+  });
+});
+
+describe("deploy app binary", () => {
+  const manifest = () => binaryManifest("api");
+
+  it("file program executable: ExecStart path absolut di current", async () => {
+    await register("api");
+    const archive = makeArchive(env.root, manifest(), BINARY_FILES, {}, { api: 0o755 });
+    const fake = fakeSystem();
+    await deploy({ paths: env.paths, sys: fake.sys, name: "api", sha: SHA1, archive, healthTimeoutMs: 5_000, stableMs: 0 });
+    const app = appPaths(env.paths, "api");
+    assert.ok(fs.readFileSync(app.dropIn, "utf8").includes(`ExecStart=${app.current}/api --port 4900`));
+  });
+
+  it("file program tanpa bit executable ditolak", async () => {
+    await register("api");
+    const archive = makeArchive(env.root, manifest(), BINARY_FILES, {}, { api: 0o644 });
+    await assert.rejects(
+      deploy({ paths: env.paths, sys: fakeSystem().sys, name: "api", sha: SHA1, archive, stableMs: 0 }),
+      /file start "api" tidak bisa dijalankan user app-api \(izin 644\): release milik root, .*; tambahkan "chmod 755 api" di build/,
+    );
+  });
+
+  it("file program tidak ada di paket ditolak", async () => {
+    await register("api");
+    const archive = makeArchive(env.root, manifest(), { other: "x" });
+    await assert.rejects(
+      deploy({ paths: env.paths, sys: fakeSystem().sys, name: "api", sha: SHA1, archive, stableMs: 0 }),
+      /file start "api" tidak bisa dijalankan \(bukan file executable di paket\)/,
+    );
+  });
+
+  // Release milik root:root (chown -R saat deploy): user app-<nama> hanya mendapat izin "lainnya".
+  const ELF = { api: "\x7fELF palsu\n" };
+  const deployApi = (/** @type {string} */ archive, sha = SHA1) =>
+    deploy({ paths: env.paths, sys: fakeSystem().sys, name: "api", sha, archive, healthTimeoutMs: 5_000, stableMs: 0 });
+
+  it("program yang hanya executable untuk pemilik (700) ditolak", async () => {
+    await register("api");
+    await assert.rejects(
+      deployApi(makeArchive(env.root, manifest(), ELF, {}, { api: 0o700 })),
+      /^DeployError: file start "api" tidak bisa dijalankan user app-api \(izin 700\): release milik root, jadi file harus bisa dijalankan semua user; tambahkan "chmod 755 api" di build$/,
+    );
+  });
+
+  it("skrip #! 711 ditolak (harus bisa dibaca); program biasa 711 dan skrip 755 lolos", async () => {
+    await register("api");
+    await assert.rejects(
+      deployApi(makeArchive(env.root, manifest(), BINARY_FILES, {}, { api: 0o711 })),
+      /^DeployError: file start "api" tidak bisa dijalankan user app-api \(izin 711\): release milik root, jadi skrip #! harus bisa dibaca dan dijalankan semua user; tambahkan "chmod 755 api" di build$/,
+    );
+    await deployApi(makeArchive(env.root, manifest(), ELF, {}, { api: 0o711 }));
+    await deployApi(makeArchive(env.root, manifest(), BINARY_FILES, {}, { api: 0o755 }), SHA2);
+  });
+
+  it("worker dan release memakai aturan yang sama", async () => {
+    await register("api");
+    const withWorker = binaryManifest("api", { workers: { jobs: { start: ["./jobs"] } } });
+    await assert.rejects(
+      deployApi(makeArchive(env.root, withWorker, { ...BINARY_FILES, jobs: "#!/bin/sh\n" }, {}, { api: 0o755, jobs: 0o750 })),
+      /file workers\.jobs "jobs" tidak bisa dijalankan user app-api \(izin 750\)/,
+    );
+  });
+
+  it("file program symlink ke luar paket ditolak", async () => {
+    await register("api");
+    const archive = makeArchive(env.root, manifest(), {}, { api: "/bin/sh" });
+    await assert.rejects(
+      deploy({ paths: env.paths, sys: fakeSystem().sys, name: "api", sha: SHA1, archive, stableMs: 0 }),
+      /file start "api" menunjuk ke luar paket/,
+    );
+  });
+
+  it("tidak memeriksa runtime", async () => {
+    await register("api");
+    const archive = makeArchive(env.root, manifest(), BINARY_FILES, {}, { api: 0o755 });
+    const fake = fakeSystem();
+    await deploy({ paths: env.paths, sys: fake.sys, name: "api", sha: SHA1, archive, healthTimeoutMs: 5_000, stableMs: 0 });
+    assert.ok(!fake.calls.some((c) => c.includes("--version") || c.includes("php-cli")));
+  });
+});
+
 describe("deploy app python", () => {
   it("service python3.<versi> dari vendor/, health check, Caddy reverse proxy", async () => {
     await register("tools");
@@ -250,12 +385,12 @@ describe("deploy app python", () => {
     const older = fakeSystem({ pythonVersion: "Python 3.11.9" });
     await assert.rejects(
       run("tools", SHA1, pythonManifest("tools"), older, PYTHON_FILES),
-      /deploy\.json minta Python 3\.12, server punya Python 3\.11\.9 di \/usr\/bin\/python3\.12/,
+      /server belum punya Python 3\.12\. Jalankan: sudo app runtime add python 3\.12/,
     );
     const missing = fakeSystem({ pythonVersion: null });
     await assert.rejects(
       run("tools", SHA1, pythonManifest("tools"), missing, PYTHON_FILES),
-      /server tidak punya \/usr\/bin\/python3\.12/,
+      /server belum punya Python 3\.12\. Jalankan: sudo app runtime add python 3\.12/,
     );
     for (const fake of [older, missing]) assert.ok(!fake.calls.some((c) => c.startsWith("systemctl restart")));
   });
@@ -443,5 +578,137 @@ describe("deploy + DNS Cloudflare", () => {
     await rollback({ paths: env.paths, sys: fake.sys, name: "words", healthTimeoutMs: 5_000, stableMs: 0, cloudflare: cf.factory });
     assert.equal(cf.calls.length, before);
     assert.ok(fake.logs.some((l) => l.includes("kata.stackfolio.web.id") && l.includes("sudo app dns-sync words")));
+  });
+});
+
+describe("workers dan release", () => {
+  const QUEUE = { queue: { start: ["php", "artisan", "queue:work", "--max-time=3600"] } };
+  const MAIL = { mail: { start: ["php", "artisan", "mail:work"] } };
+  const workerDropIn = (/** @type {string} */ worker) =>
+    path.join(env.paths.systemdDir, `app-worker@toko:${worker}.service.d`, "10-deploy.conf");
+
+  it("worker dipasang: drop-in per worker, enable, restart, user app", async () => {
+    await register("toko");
+    const fake = fakeSystem();
+    await run("toko", SHA1, phpManifest("toko", { workers: QUEUE }), fake, PHP_FILES);
+    const dropIn = fs.readFileSync(workerDropIn("queue"), "utf8");
+    assert.ok(dropIn.includes("User=app-toko"));
+    assert.ok(dropIn.includes(`ExecStart=${env.paths.runtimes}/php/8.4/php artisan queue:work --max-time=3600\n`), dropIn);
+    assert.ok(dropIn.includes(`Environment=PHP_BINARY=${env.paths.runtimes}/php/8.4/php\n`), dropIn);
+    assert.ok(fake.calls.includes("systemctl enable --quiet app-worker@toko:queue.service"));
+    assert.ok(fake.calls.includes("systemctl restart app-worker@toko:queue.service"));
+  });
+
+  it("Caddy di-reload sebelum worker di-restart", async () => {
+    await register("toko");
+    const fake = fakeSystem();
+    await run("toko", SHA1, phpManifest("toko", { workers: QUEUE }), fake, PHP_FILES);
+    const reload = fake.calls.indexOf("systemctl reload caddy");
+    const restart = fake.calls.indexOf("systemctl restart app-worker@toko:queue.service");
+    assert.ok(reload >= 0 && restart > reload, fake.calls.join("\n"));
+  });
+
+  it("worker yang dihapus dari deploy.json dihentikan dan drop-in-nya dibuang", async () => {
+    await register("toko");
+    await run("toko", SHA1, phpManifest("toko", { workers: { ...QUEUE, ...MAIL } }), fakeSystem(), PHP_FILES);
+    assert.ok(fs.existsSync(workerDropIn("mail")));
+    const fake = fakeSystem();
+    await run("toko", SHA2, phpManifest("toko", { workers: QUEUE }), fake, PHP_FILES);
+    assert.equal(fs.existsSync(path.dirname(workerDropIn("mail"))), false);
+    assert.ok(fs.existsSync(workerDropIn("queue")));
+    assert.ok(fake.calls.includes("systemctl disable --now --quiet app-worker@toko:mail.service"));
+  });
+
+  it("worker mati setelah start → app dan worker kembali ke release sebelumnya", async () => {
+    await register("toko");
+    await run("toko", SHA1, phpManifest("toko", { workers: QUEUE }), fakeSystem(), PHP_FILES);
+    const app = appPaths(env.paths, "toko");
+    const oldDropIn = fs.readFileSync(workerDropIn("queue"), "utf8");
+    const oldCurrent = fs.readlinkSync(app.current);
+    const fake = fakeSystem({ restarts: (u) => (u.startsWith("app-worker@") ? 1 : 0) });
+    await assert.rejects(
+      run("toko", SHA2, phpManifest("toko", { workers: { queue: { start: ["php", "artisan", "queue:work"], memory: "200M" } } }), fake, PHP_FILES),
+      /worker queue berhenti setelah start \(sudo app logs toko --worker queue\)/,
+    );
+    assert.equal(fs.readlinkSync(app.current), oldCurrent);
+    assert.equal(fs.readFileSync(workerDropIn("queue"), "utf8"), oldDropIn);
+    assert.equal(readState(app, "toko").history.at(-1)?.result, "failed");
+  });
+
+  it("release dijalankan sebelum versi baru aktif, di folder release baru", async () => {
+    await register("toko");
+    const fake = fakeSystem();
+    await run("toko", SHA1, phpManifest("toko", { release: ["php", "artisan", "migrate", "--force"] }), fake, PHP_FILES);
+    const app = appPaths(env.paths, "toko");
+    const runIndex = fake.calls.findIndex((c) => c.startsWith("systemd-run "));
+    const restartIndex = fake.calls.indexOf("systemctl restart app@toko.service");
+    assert.ok(runIndex >= 0 && runIndex < restartIndex, fake.calls.join("\n"));
+    const call = fake.calls[runIndex] ?? "";
+    assert.ok(call.includes(`WorkingDirectory=${app.releases}${path.sep}`), call);
+    assert.ok(call.includes("RuntimeMaxSec=600"), call);
+    assert.ok(call.includes("--uid=app-toko"), call);
+    assert.ok(call.includes(` --setenv=PHP_BINARY=${env.paths.runtimes}/php/8.4/php `), call);
+    assert.ok(call.endsWith(` -- ${env.paths.runtimes}/php/8.4/php artisan migrate --force`), call);
+    assert.ok(fake.logs.some((l) => l.startsWith("[release] $ php artisan migrate --force")));
+  });
+
+  it("release gagal → deploy dibatalkan, app lama tidak disentuh", async () => {
+    await register("toko");
+    await run("toko", SHA1, phpManifest("toko"), fakeSystem(), PHP_FILES);
+    const app = appPaths(env.paths, "toko");
+    const oldCurrent = fs.readlinkSync(app.current);
+    const releases = fs.readdirSync(app.releases).length;
+    const fake = fakeSystem({
+      runHook: (cmd) => (cmd === "systemd-run" ? { status: 1, stdout: "", stderr: "SQLSTATE gagal\n" } : undefined),
+    });
+    await assert.rejects(
+      run("toko", SHA2, phpManifest("toko", { release: ["php", "artisan", "migrate"] }), fake, PHP_FILES),
+      /perintah release gagal \(kode 1\); versi lama tetap jalan/,
+    );
+    assert.equal(fs.readlinkSync(app.current), oldCurrent);
+    assert.ok(!fake.calls.some((c) => c.startsWith("systemctl restart app@")));
+    assert.equal(fs.readdirSync(app.releases).length, releases);
+    assert.equal(readState(app, "toko").history.at(-1)?.result, "failed");
+    assert.ok(fake.logs.some((l) => l.includes("[release] SQLSTATE gagal")));
+  });
+
+  it("rollback mengembalikan daftar worker release sebelumnya", async () => {
+    await register("toko");
+    await run("toko", SHA1, phpManifest("toko", { workers: QUEUE }), fakeSystem(), PHP_FILES);
+    await run("toko", SHA2, phpManifest("toko", { workers: { ...QUEUE, ...MAIL } }), fakeSystem(), PHP_FILES);
+    assert.ok(fs.existsSync(workerDropIn("mail")));
+    await rollback({ paths: env.paths, sys: fakeSystem().sys, name: "toko", healthTimeoutMs: 5_000, stableMs: 0 });
+    assert.equal(fs.existsSync(path.dirname(workerDropIn("mail"))), false);
+    assert.ok(fs.existsSync(workerDropIn("queue")));
+  });
+
+  it("restart app menyalakan ulang worker", async () => {
+    await register("toko");
+    await run("toko", SHA1, phpManifest("toko", { workers: QUEUE }), fakeSystem(), PHP_FILES);
+    const fake = fakeSystem();
+    await restartApp({ paths: env.paths, sys: fake.sys, name: "toko", healthTimeoutMs: 5_000, stableMs: 0 });
+    assert.ok(fake.calls.includes("systemctl restart app-worker@toko:queue.service"));
+  });
+
+  it("app tanpa workers dan release tidak memanggil systemd-run maupun app-worker", async () => {
+    await register("words");
+    const fake = fakeSystem();
+    await run("words", SHA1, nodeManifest("words"), fake);
+    assert.ok(!fake.calls.some((c) => c.startsWith("systemd-run") || c.includes("app-worker")), fake.calls.join("\n"));
+  });
+
+  it("file worker tidak ada di paket ditolak dengan label workers.<nama>", async () => {
+    await register("toko");
+    const manifest = phpManifest("toko", { workers: { queue: { start: ["php", "worker.php"] } } });
+    await assert.rejects(run("toko", SHA1, manifest, fakeSystem(), PHP_FILES), /file workers\.queue "worker\.php" tidak ada di paket/);
+  });
+
+  it("app binary: file release tanpa bit executable ditolak dengan label release", async () => {
+    await register("api");
+    const archive = makeArchive(env.root, binaryManifest("api", { release: ["./migrate"] }), { ...BINARY_FILES, migrate: "#!/bin/sh\n" }, {}, { api: 0o755, migrate: 0o644 });
+    await assert.rejects(
+      deploy({ paths: env.paths, sys: fakeSystem().sys, name: "api", sha: SHA1, archive, stableMs: 0 }),
+      /file release "migrate" tidak bisa dijalankan/,
+    );
   });
 });

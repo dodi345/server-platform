@@ -19,4 +19,4 @@ jobs:
       # test/caddy-validate.test.js memakai image caddy lewat Docker (tersedia di runner).
       - run: npm test
       - name: shellcheck
-        run: shellcheck setup/*.sh bin/app-deploy-ssh
+        run: shellcheck setup/*.sh setup/lib/*.sh bin/app-deploy-ssh

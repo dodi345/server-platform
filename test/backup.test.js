@@ -180,6 +180,38 @@ describe("deploy.json: field backup", () => {
   });
 });
 
+/**
+ * App "words" dengan worker, database berisi 'dari-backup' yang sudah di-backup, lalu diubah jadi 'data-terbaru'.
+ * @param {Record<string, { start: string[] }>} workers
+ */
+async function setupWorkerApp(workers) {
+  await main(["register", "words"], { paths: env.paths, sys: fakeSystem().sys });
+  const app = appPaths(env.paths, "words");
+  fs.writeFileSync(app.env, "TOKEN=rahasia-app\n");
+  const manifest = nodeManifest("words", { backup: ["data/app.db"], workers });
+  await deploy({ paths: env.paths, sys: fakeSystem().sys, name: "words", sha: "abcdef1234", archive: makeArchive(env.root, manifest, NODE_FILES), stableMs: 0 });
+  const db = new DatabaseSync(path.join(app.shared, "data", "app.db"));
+  db.exec("CREATE TABLE kata (teks TEXT); INSERT INTO kata VALUES ('dari-backup');");
+  const keys = configure();
+  const s3 = fakeS3();
+  await runBackup({ paths: env.paths, sys: fakeSystem().sys, s3: () => s3 });
+  db.exec("DELETE FROM kata; INSERT INTO kata VALUES ('data-terbaru');");
+  db.close();
+  const rows = () => {
+    const current = new DatabaseSync(path.join(app.shared, "data", "app.db"), { readOnly: true });
+    const all = current.prepare("SELECT teks FROM kata").all().map((r) => r.teks);
+    current.close();
+    return all;
+  };
+  return { app, keys, s3, rows };
+}
+
+/** @param {string} unit @param {string} [action] */
+const failing = (unit, action = "stop") => (/** @type {string} */ cmd, /** @type {string[]} */ args) =>
+  cmd === "systemctl" && args[0] === action && args[1] === unit ? { status: 1, stdout: "", stderr: `Failed to ${action} ${unit}` } : undefined;
+
+const TWO_WORKERS = { mail: { start: ["node", "dist/server.js"] }, queue: { start: ["node", "dist/server.js"] } };
+
 describe("backup → verify → restore (R2 palsu, SQLite sungguhan)", () => {
   it("snapshot konsisten walau database sedang dibuka; isi terenkripsi; state tercatat", async () => {
     const { db } = await setupApp();
@@ -235,6 +267,38 @@ describe("backup → verify → restore (R2 palsu, SQLite sungguhan)", () => {
     await restoreBackup({ paths: env.paths, sys: fake.sys }, s3, "words", "latest", keys.privateKey, { withEnv: true });
     assert.equal(fs.readFileSync(app.env, "utf8"), "TOKEN=rahasia-app\n");
     assert.equal(fs.statSync(app.env).mode & 0o777, 0o600);
+  });
+
+  it("restore menghentikan worker; restore gagal menyalakan worker lagi", async () => {
+    await main(["register", "words"], { paths: env.paths, sys: fakeSystem().sys });
+    const app = appPaths(env.paths, "words");
+    fs.writeFileSync(app.env, "TOKEN=rahasia-app\n");
+    const manifest = nodeManifest("words", { backup: ["data/app.db"], workers: { queue: { start: ["node", "dist/server.js"] } } });
+    await deploy({ paths: env.paths, sys: fakeSystem().sys, name: "words", sha: "abcdef1234", archive: makeArchive(env.root, manifest, NODE_FILES), stableMs: 0 });
+    const db = new DatabaseSync(path.join(app.shared, "data", "app.db"));
+    db.exec("CREATE TABLE kata (teks TEXT); INSERT INTO kata VALUES ('a');");
+    db.close();
+    const keys = configure();
+    const s3 = fakeS3();
+    await runBackup({ paths: env.paths, sys: fakeSystem().sys, s3: () => s3 });
+
+    const ok = fakeSystem();
+    await restoreBackup({ paths: env.paths, sys: ok.sys }, s3, "words", "latest", keys.privateKey, { withEnv: false });
+    const stopApp = ok.calls.indexOf("systemctl stop app@words.service");
+    const stopWorker = ok.calls.indexOf("systemctl stop app-worker@words:queue.service");
+    assert.ok(stopApp >= 0 && stopWorker > stopApp, ok.calls.join("\n"));
+
+    // Restore gagal (folder data tidak bisa ditulis): worker dinyalakan lagi.
+    fs.chmodSync(path.join(app.shared, "data"), 0o555);
+    const fake = fakeSystem();
+    try {
+      await assert.rejects(restoreBackup({ paths: env.paths, sys: fake.sys }, s3, "words", "latest", keys.privateKey, { withEnv: false }), /restore gagal/);
+    } finally {
+      fs.chmodSync(path.join(app.shared, "data"), 0o755);
+    }
+    const startApp = fake.calls.indexOf("systemctl start app@words.service");
+    const startWorker = fake.calls.indexOf("systemctl start app-worker@words:queue.service");
+    assert.ok(startApp >= 0 && startWorker > startApp, fake.calls.join("\n"));
   });
 
   it("restore gagal di tengah: data lama dikembalikan dan app dinyalakan lagi", async () => {
@@ -311,6 +375,53 @@ describe("backup → verify → restore (R2 palsu, SQLite sungguhan)", () => {
 
     assert.equal(fs.readFileSync(path.join(media, "foto.txt"), "utf8"), "foto terbaru");
     assert.ok(fake.calls.includes("systemctl start app@words.service"), fake.calls.join("\n"));
+  });
+
+  it("worker gagal dihentikan → data tidak disentuh, app dan semua worker dinyalakan lagi", async () => {
+    const { app, keys, s3, rows } = await setupWorkerApp(TWO_WORKERS);
+    const fake = fakeSystem({ runHook: failing("app-worker@words:queue.service") });
+    await assert.rejects(
+      restoreBackup({ paths: env.paths, sys: fake.sys }, s3, "words", "latest", keys.privateKey, { withEnv: false }),
+      (/** @type {unknown} */ err) =>
+        err instanceof BackupError &&
+        /^restore gagal: systemctl stop app-worker@words:queue\.service gagal \(kode 1\)/.test(err.message) &&
+        /\nData tidak diubah; words dinyalakan lagi\.$/.test(err.message),
+    );
+    assert.deepEqual(rows(), ["data-terbaru"]);
+    assert.deepEqual(fs.readdirSync(path.join(app.shared, "data")).filter((f) => f.includes(".sebelum-restore-")), []);
+    const at = (/** @type {string} */ call) => fake.calls.indexOf(call);
+    assert.ok(at("systemctl stop app-worker@words:mail.service") > at("systemctl stop app@words.service"), fake.calls.join("\n"));
+    assert.ok(at("systemctl start app@words.service") > at("systemctl stop app-worker@words:queue.service"), fake.calls.join("\n"));
+    assert.ok(at("systemctl start app-worker@words:mail.service") > 0, fake.calls.join("\n"));
+    assert.ok(at("systemctl start app-worker@words:queue.service") > 0, fake.calls.join("\n"));
+  });
+
+  it("restore gagal dan worker gagal dinyalakan lagi → pesan menyebut worker itu", async () => {
+    const { app, keys, s3 } = await setupWorkerApp(TWO_WORKERS);
+    fs.chmodSync(path.join(app.shared, "data"), 0o555);
+    const fake = fakeSystem({ runHook: failing("app-worker@words:queue.service", "start") });
+    try {
+      await assert.rejects(
+        restoreBackup({ paths: env.paths, sys: fake.sys }, s3, "words", "latest", keys.privateKey, { withEnv: false }),
+        (/** @type {unknown} */ err) =>
+          err instanceof BackupError &&
+          /\nData lama dikembalikan; words dinyalakan lagi, tapi worker queue gagal dinyalakan lagi \(sudo app status words\)\.$/.test(err.message),
+      );
+    } finally {
+      fs.chmodSync(path.join(app.shared, "data"), 0o755);
+    }
+    const both = fakeSystem({
+      runHook: (cmd, args) => failing("app@words.service", "start")(cmd, args) ?? failing("app-worker@words:queue.service", "start")(cmd, args),
+    });
+    fs.chmodSync(path.join(app.shared, "data"), 0o555);
+    try {
+      await assert.rejects(
+        restoreBackup({ paths: env.paths, sys: both.sys }, s3, "words", "latest", keys.privateKey, { withEnv: false }),
+        /tapi words dan worker queue gagal dinyalakan lagi \(sudo app status words\)\.$/,
+      );
+    } finally {
+      fs.chmodSync(path.join(app.shared, "data"), 0o755);
+    }
   });
 
   it("kunci privat yang bukan pasangan config ditolak sebelum mengunduh", async () => {
@@ -467,6 +578,32 @@ describe("CLI backup", () => {
     const restore = cliCtx(["words"], s3);
     assert.equal(await main(["backup-restore", "words", "latest", "--key-file", keyFile], restore.ctx), 0, restore.fake.logs.join("\n"));
     assert.ok(restore.fake.calls.includes("systemctl restart app@words.service"));
+  });
+
+  it("backup-restore: data pulih tapi app tidak sehat → worker tidak dibiarkan mati, dan dilaporkan", async () => {
+    const { keys, s3, rows } = await setupWorkerApp(TWO_WORKERS);
+    const keyFile = path.join(env.root, "kunci.txt");
+    fs.writeFileSync(keyFile, `${keys.privateKey}\n`);
+    const fake = fakeSystem({ activeState: (unit) => (unit === "app@words.service" ? "failed" : "active") });
+    const restore = cliCtx(["words"], s3, fake);
+    assert.equal(await main(["backup-restore", "words", "latest", "--key-file", keyFile], restore.ctx), 1);
+    assert.deepEqual(rows(), ["dari-backup"]);
+    const restart = fake.calls.indexOf("systemctl restart app@words.service");
+    assert.ok(restart >= 0, fake.calls.join("\n"));
+    for (const worker of ["mail", "queue"]) {
+      assert.ok(fake.calls.lastIndexOf(`systemctl start app-worker@words:${worker}.service`) > restart, fake.calls.join("\n"));
+    }
+    assert.match(
+      fake.logs.join("\n"),
+      /✗ app@words\.service crash saat start\nData sudah dipulihkan, tapi words belum sehat; worker dinyalakan lagi \(sudo app status words\)\./,
+    );
+
+    const failed = fakeSystem({
+      activeState: (unit) => (unit === "app@words.service" ? "failed" : "active"),
+      runHook: failing("app-worker@words:queue.service", "start"),
+    });
+    assert.equal(await main(["backup-restore", "words", "latest", "--key-file", keyFile], cliCtx(["words"], s3, failed).ctx), 1);
+    assert.match(failed.logs.join("\n"), /Data sudah dipulihkan, tapi words belum sehat; worker queue gagal dinyalakan lagi \(sudo app status words\)\./);
   });
 });
 

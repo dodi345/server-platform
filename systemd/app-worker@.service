@@ -1,0 +1,36 @@
+# server-platform: template worker (proses pendamping) app (app-worker@<app>:<worker>.service).
+# ExecStart, User, WorkingDirectory, EnvironmentFile, ReadWritePaths, dan MemoryMax ada di drop-in yang
+# dibuat app-deploy: /etc/systemd/system/app-worker@<nama>.service.d/10-deploy.conf
+[Unit]
+Description=Worker %i (server-platform)
+After=network-online.target
+Wants=network-online.target
+# Gagal start 5x dalam 5 menit (mis. error 409 Telegram) = berhenti mencoba.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=nobody
+Group=nogroup
+Environment=NODE_ENV=production
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+MemoryMax=300M
+UMask=0027
+
+# Pengamanan: app hanya bisa menulis ke folder shared miliknya.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

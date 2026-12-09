@@ -1,4 +1,4 @@
-# server-platform: template service untuk semua app node (app@<nama>.service).
+# server-platform: template service untuk semua app service (app@<nama>.service).
 # ExecStart dan MemoryMax per app ada di drop-in yang dibuat app-deploy:
 #   /etc/systemd/system/app@<nama>.service.d/10-deploy.conf
 [Unit]

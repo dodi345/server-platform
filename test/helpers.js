@@ -13,10 +13,12 @@ import { platformPaths, realRun } from "../lib/system.js";
  * @typedef {object} FakeOptions
  * @property {(url: string) => number} [health] status HTTP per panggilan (default 200)
  * @property {boolean} [caddyValid]
- * @property {string} [nodeVersion]
+ * @property {string | null} [nodeVersion] output `node --version`; null = tidak terpasang
+ * @property {string | null} [phpVersion] jawaban pembungkus `<runtimes>/php/<versi>/php -r` (mayor.minor, default "8.4"); null = tidak terpasang
  * @property {string | null} [pythonVersion] output `python3.x --version`; null = tidak terpasang
- * @property {() => string} [activeState] hasil `systemctl is-active`
- * @property {() => number} [restarts] NRestarts (restart otomatis karena crash)
+ * @property {(unit: string) => string} [activeState] hasil `systemctl is-active` per unit
+ * @property {(unit: string) => number} [restarts] NRestarts (restart otomatis karena crash) per unit
+ * @property {(cmd: string, args: string[]) => import("../lib/system.js").RunResult | undefined} [runHook] paksa hasil perintah tertentu (undefined = biasa)
  */
 
 export function createTestEnv() {
@@ -46,15 +48,24 @@ export function fakeSystem(options = {}) {
   const sys = {
     run: (cmd, args, opts) => {
       calls.push([cmd, ...args].join(" "));
+      const forced = options.runHook?.(cmd, args);
+      if (forced !== undefined) return forced;
       if (cmd === "tar" || cmd === "ssh-keygen") return realRun(cmd, args, opts);
       const ok = (/** @type {string} */ stdout = "") => ({ status: 0, stdout, stderr: "" });
-      if (cmd.endsWith("/node") && args[0] === "--version") return ok(`${options.nodeVersion ?? "v24.11.1"}\n`);
+      if (cmd.endsWith("/node") && args[0] === "--version") {
+        if (options.nodeVersion === null) return { status: 127, stdout: "", stderr: `${cmd}: not found` };
+        return ok(`${options.nodeVersion ?? "v24.11.1"}\n`);
+      }
+      if (cmd.endsWith("/php") && args[0] === "-r") {
+        if (options.phpVersion === null) return { status: 127, stdout: "", stderr: `${cmd}: not found` };
+        return ok(options.phpVersion ?? "8.4");
+      }
       if (/\/python3\.\d+$/.test(cmd) && args[0] === "--version") {
         if (options.pythonVersion === null) return { status: 127, stdout: "", stderr: `${cmd}: not found` };
         return ok(`${options.pythonVersion ?? "Python 3.12.3"}\n`);
       }
-      if (cmd === "systemctl" && args[0] === "is-active") return ok(`${options.activeState?.() ?? "active"}\n`);
-      if (cmd === "systemctl" && args[0] === "show" && args.includes("--value")) return ok(`${options.restarts?.() ?? 0}\n`);
+      if (cmd === "systemctl" && args[0] === "is-active") return ok(`${options.activeState?.(args[1] ?? "") ?? "active"}\n`);
+      if (cmd === "systemctl" && args[0] === "show" && args.includes("--value")) return ok(`${options.restarts?.(args.at(-1) ?? "") ?? 0}\n`);
       if (cmd === "systemctl" && args[0] === "show") {
         return ok(
           "ActiveState=active\nSubState=running\nNRestarts=0\nMemoryCurrent=52428800\nCPUUsageNSec=1500000000\nActiveEnterTimestamp=Tue 2026-11-24 10:00:00 UTC\n",
@@ -83,8 +94,9 @@ export function fakeSystem(options = {}) {
  * @param {Record<string, unknown>} manifest
  * @param {Record<string, string>} files path relatif → isi
  * @param {Record<string, string>} [links] path relatif → target symlink (apa adanya)
+ * @param {Record<string, number>} [modes] path relatif → mode (chmod sebelum tar)
  */
-export function makeArchive(dir, manifest, files, links = {}) {
+export function makeArchive(dir, manifest, files, links = {}, modes = {}) {
   const src = fs.mkdtempSync(path.join(dir, "src-"));
   fs.writeFileSync(path.join(src, "deploy.json"), JSON.stringify(manifest));
   for (const [file, content] of Object.entries(files)) {
@@ -95,6 +107,7 @@ export function makeArchive(dir, manifest, files, links = {}) {
     fs.mkdirSync(path.dirname(path.join(src, file)), { recursive: true });
     fs.symlinkSync(target, path.join(src, file));
   }
+  for (const [file, mode] of Object.entries(modes)) fs.chmodSync(path.join(src, file), mode);
   const archive = path.join(dir, `${path.basename(src)}.tgz`);
   const result = realRun("tar", ["-czf", archive, "-C", src, "."]);
   if (result.status !== 0) throw new Error(result.stderr);
@@ -144,6 +157,49 @@ export function pythonManifest(name, overrides = {}) {
 }
 
 export const PYTHON_FILES = { "vendor/tools_work/__init__.py": "\n", "vendor/gunicorn/__init__.py": "\n" };
+
+/**
+ * App PHP mode root (FrankenPHP melayani folder public/).
+ * @param {string} name
+ * @param {Record<string, unknown>} [overrides]
+ */
+export function phpManifest(name, overrides = {}) {
+  return {
+    name,
+    type: "php",
+    domains: [`${name}.stackfolio.web.id`],
+    php: "8.4",
+    build: "composer install --no-dev",
+    package: ["public", "artisan"],
+    port: 4800,
+    root: "public",
+    health: "/",
+    ...overrides,
+  };
+}
+
+export const PHP_FILES = { "public/index.php": "<?php echo 'ok';\n", artisan: "<?php\n" };
+
+/**
+ * App binary (hasil kompilasi, mis. Go).
+ * @param {string} name
+ * @param {Record<string, unknown>} [overrides]
+ */
+export function binaryManifest(name, overrides = {}) {
+  return {
+    name,
+    type: "binary",
+    domains: [`${name}.stackfolio.web.id`],
+    build: "go build -o api .",
+    package: ["api"],
+    port: 4900,
+    start: ["./api", "--port", "4900"],
+    health: "/health",
+    ...overrides,
+  };
+}
+
+export const BINARY_FILES = { api: "#!/bin/sh\n" };
 
 /** @typedef {import("../lib/cloudflare.js").Zone} Zone */
 /** @typedef {import("../lib/cloudflare.js").DnsRecord & { zoneId: string }} ZoneRecord */

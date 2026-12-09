@@ -43,8 +43,10 @@ jobs:
             const m = JSON.parse(fs.readFileSync("deploy.json", "utf8"));
             if (m.node !== undefined && !/^\d{2}$/.test(m.node)) throw new Error("deploy.json node: versi mayor, mis. \"24\"");
             if (m.python !== undefined && !/^3\.\d{1,2}$/.test(m.python)) throw new Error("deploy.json python: mis. \"3.12\"");
+            if (m.php !== undefined && !/^8\.\d$/.test(m.php)) throw new Error("deploy.json php: mis. \"8.6\"");
+            if (m.go !== undefined && !/^1\.\d{1,2}(\.\d+)?$/.test(m.go)) throw new Error("deploy.json go: mis. \"1.27\"");
             if (!Array.isArray(m.package) || m.package.length === 0) throw new Error("deploy.json package wajib diisi");
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `node=${m.node ?? ""}\npython=${m.python ?? ""}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `node=${m.node ?? ""}\npython=${m.python ?? ""}\nphp=${m.php ?? ""}\ngo=${m.go ?? ""}\n`);
             console.log(`app ${m.name} (${m.type}), domain: ${(m.domains ?? []).join(", ")}`);
           '
 
@@ -60,6 +62,20 @@ jobs:
         if: steps.manifest.outputs.python != ''
         with:
           python-version: ${{ steps.manifest.outputs.python }}
+
+      # App php: versi dari deploy.json (untuk `composer install`); samakan dengan PHP FrankenPHP di server.
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        if: steps.manifest.outputs.php != ''
+        with:
+          php-version: ${{ steps.manifest.outputs.php }}
+          tools: composer
+          coverage: none
+
+      # Versi Go untuk build saja (hasilnya satu file program, server tidak butuh Go).
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.manifest.outputs.go != ''
+        with:
+          go-version: ${{ steps.manifest.outputs.go }}
 
       - name: Build
         run: |

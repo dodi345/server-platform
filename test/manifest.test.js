@@ -164,6 +164,164 @@ describe("parseManifest", () => {
   });
 });
 
+const PHP = {
+  name: "toko",
+  type: "php",
+  php: "8.4",
+  domains: ["toko.example.com"],
+  build: "composer install --no-dev --optimize-autoloader",
+  package: ["app", "public", "vendor", "artisan"],
+  root: "public",
+  port: 4800,
+  health: "/up",
+  shared: ["storage"],
+  memory: "256M",
+};
+const BINARY = {
+  name: "api",
+  type: "binary",
+  domains: ["api.example.com"],
+  build: "CGO_ENABLED=0 go build -o api ./cmd/api",
+  package: ["api"],
+  port: 4900,
+  start: ["./api", "--port", "4900"],
+  health: "/health",
+};
+
+describe("parseManifest: php, binary, workers, release", () => {
+  it("app php mode root: versi, root, default health, tanpa worker", () => {
+    const m = parseManifest({ ...PHP, health: undefined });
+    assert.equal(m.type, "php");
+    if (m.type !== "php") return;
+    assert.equal(m.php, "8.4");
+    assert.equal(m.root, "public");
+    assert.equal(m.start, null);
+    assert.equal(m.health, "/");
+    assert.equal(m.php_ini, null);
+    assert.equal(m.node, null);
+    assert.deepEqual(m.workers, []);
+    assert.equal(m.release, null);
+  });
+
+  it("app php: root dan start sekaligus, atau tanpa keduanya, ditolak", () => {
+    assert.throws(() => parseManifest({ ...PHP, start: ["php", "server.php"] }), /tepat satu dari "root" atau "start"/);
+    assert.throws(() => parseManifest({ ...PHP, root: undefined }), /tepat satu dari "root" atau "start"/);
+  });
+
+  it("app php mode start: start[0] harus php", () => {
+    const base = { ...PHP, root: undefined };
+    assert.throws(() => parseManifest({ ...base, start: ["node", "server.js"] }), /start/);
+    const m = parseManifest({ ...base, start: ["php", "server.php"] });
+    assert.equal(m.type, "php");
+    if (m.type !== "php") return;
+    assert.deepEqual(m.start, ["php", "server.php"]);
+    assert.equal(m.root, null);
+  });
+
+  it("app php: versi PHP harus 8.x", () => {
+    assert.throws(() => parseManifest({ ...PHP, php: "7.4" }), /php: versi PHP 8\.x, mis\. "8\.6"/);
+    assert.throws(() => parseManifest({ ...PHP, php: "8" }), /php:/);
+    assert.throws(() => parseManifest({ ...PHP, php: undefined }), /php:/);
+  });
+
+  it("app php: php_ini folder relatif dan node untuk build", () => {
+    const m = parseManifest({ ...PHP, php_ini: "config/php", node: "24" });
+    assert.equal(m.type, "php");
+    if (m.type !== "php") return;
+    assert.equal(m.php_ini, "config/php");
+    assert.equal(m.node, "24");
+    assert.throws(() => parseManifest({ ...PHP, php_ini: "../x" }), /php_ini/);
+  });
+
+  it("app binary: ./ di depan dibuang, path keluar release ditolak", () => {
+    const m = parseManifest(BINARY);
+    assert.equal(m.type, "binary");
+    if (m.type !== "binary") return;
+    assert.deepEqual(m.start, ["api", "--port", "4900"]);
+    assert.equal(m.go, null);
+    assert.equal(m.node, null);
+    assert.equal(parseManifest({ ...BINARY, go: "1.23" }).type, "binary");
+    for (const start of [["../api"], ["/usr/bin/api"], ["."], ["./"]]) {
+      assert.throws(() => parseManifest({ ...BINARY, start }), /start/, JSON.stringify(start));
+    }
+    assert.throws(() => parseManifest({ ...BINARY, go: "2.0" }), /go: versi Go untuk build, mis\. "1\.27"/);
+  });
+
+  it("workers: nama, jumlah, start mengikuti tipe app, memory default dari app", () => {
+    const w = (n) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`w${i}`, { start: ["php", "artisan", "x"] }]));
+    assert.throws(() => parseManifest({ ...PHP, workers: w(6) }), /maks 5 worker/);
+    assert.equal(parseManifest({ ...PHP, workers: w(5) }).workers.length, 5);
+    assert.throws(() => parseManifest({ ...PHP, workers: { Queue: { start: ["php", "a.php"] } } }), /workers/);
+    assert.throws(() => parseManifest({ ...PHP, workers: { queue: { start: ["node", "x.js"] } } }), /workers\.queue\.start/);
+    assert.throws(() => parseManifest({ ...PHP, workers: { queue: { start: ["php", "a.php"], port: 1 } } }), /workers\.queue\.port: field tidak dikenal/);
+    const m = parseManifest({
+      ...PHP,
+      workers: {
+        queue: { start: ["php", "artisan", "queue:work"], memory: "128M" },
+        jadwal: { start: ["php", "artisan", "schedule:work"] },
+      },
+    });
+    assert.deepEqual(m.type === "php" ? m.workers : [], [
+      { name: "jadwal", start: ["php", "artisan", "schedule:work"], memory: "256M" },
+      { name: "queue", start: ["php", "artisan", "queue:work"], memory: "128M" },
+    ]);
+    const b = parseManifest({ ...BINARY, workers: { jobs: { start: ["./api", "--jobs"] } } });
+    assert.deepEqual(b.type === "binary" ? b.workers[0]?.start : [], ["api", "--jobs"]);
+  });
+
+  it("release: aturan start tipe app; tidak dikenal di situs statis", () => {
+    const m = parseManifest(nodeManifest("api", { release: ["node", "migrate.js"] }));
+    assert.equal(m.type === "node" ? m.release?.[0] : null, "node");
+    assert.throws(() => parseManifest(nodeManifest("api", { release: ["python", "m.py"] })), /release/);
+    assert.throws(() => parseManifest(nodeManifest("api", { workers: [] })), /workers/);
+    const site = { name: "situs", type: "static", domains: ["s.com"], package: ["dist"] };
+    assert.throws(() => parseManifest({ ...site, release: ["node", "x.js"] }), /release: field tidak dikenal/);
+    assert.throws(() => parseManifest({ ...site, workers: {} }), /workers: field tidak dikenal/);
+  });
+
+  it("app node dan python lama tanpa field baru tetap valid", () => {
+    const n = parseManifest(nodeManifest("lajur"));
+    assert.deepEqual(n, {
+      name: "lajur",
+      domains: ["lajur.stackfolio.web.id"],
+      redirect_www: false,
+      build: "npm ci && npm run build",
+      package: ["dist", "package.json"],
+      port: 4300,
+      start: ["node", "dist/server.js"],
+      health: "/api/health",
+      shared: ["data"],
+      memory: "300M",
+      required_env: [],
+      backup: [],
+      workers: [],
+      release: null,
+      type: "node",
+      node: "24",
+    });
+    const p = parseManifest(pythonManifest("grammar"));
+    assert.deepEqual(p, {
+      name: "grammar",
+      domains: ["grammar.stackfolio.web.id"],
+      redirect_www: false,
+      build: 'python -m pip install --target vendor ".[server]"',
+      package: ["vendor"],
+      port: 4700,
+      start: ["python", "-m", "gunicorn", "--bind", "127.0.0.1:4700", "tools_work.web.wsgi:app"],
+      health: "/api/health",
+      shared: [],
+      memory: "300M",
+      required_env: [],
+      backup: [],
+      workers: [],
+      release: null,
+      type: "python",
+      python: "3.12",
+      node: null,
+    });
+  });
+});
+
 describe("conflicts", () => {
   it("domain atau port yang sama dengan app lain; app sendiri diabaikan", () => {
     const a = parseManifest(nodeManifest("satu", { domains: ["x.com"], port: 4300 }));
@@ -184,5 +342,14 @@ describe("conflicts", () => {
     const site = parseManifest({ name: "situs", type: "static", domains: ["s.com"], package: ["dist"] });
     const api = parseManifest(nodeManifest("api"));
     assert.deepEqual(conflicts(site, [api]), []);
+  });
+
+  it("port app php dan binary bentrok dengan app lain", () => {
+    const php = parseManifest({ ...PHP, port: 4800 });
+    const bin = parseManifest({ ...BINARY, port: 4800 });
+    const node = parseManifest(nodeManifest("words", { port: 4800 }));
+    assert.deepEqual(conflicts(php, [bin]), ['port 4800 sudah dipakai app "api"']);
+    assert.deepEqual(conflicts(bin, [node]), ['port 4800 sudah dipakai app "words"']);
+    assert.deepEqual(conflicts(node, [php]), ['port 4800 sudah dipakai app "toko"']);
   });
 });
